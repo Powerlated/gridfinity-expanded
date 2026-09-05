@@ -1,3 +1,8 @@
+//! Terminal tessellation samples shared analytic edges once and fills each face in its surface coordinates.
+
+#[path = "tess_boundary.rs"]
+mod boundary;
+
 use crate::math::{Vec2, Vec3, weld_key};
 use crate::mesh::{Mesh, weld_triangles};
 use crate::topo::{EdgeId, Solid};
@@ -25,12 +30,7 @@ impl Tessellation {
             for i in 0..3 {
                 let (p, n) = (t.pos[i], t.nrm[i]);
                 out.extend_from_slice(&[
-                    p.x as f32,
-                    p.y as f32,
-                    p.z as f32,
-                    n.x as f32,
-                    n.y as f32,
-                    n.z as f32,
+                    p.x as f32, p.y as f32, p.z as f32, n.x as f32, n.y as f32, n.z as f32,
                 ]);
             }
         }
@@ -55,12 +55,7 @@ impl Tessellation {
                 let p = representative[&keys[i]];
                 let n = t.nrm[i];
                 out.extend_from_slice(&[
-                    p.x as f32,
-                    p.y as f32,
-                    p.z as f32,
-                    n.x as f32,
-                    n.y as f32,
-                    n.z as f32,
+                    p.x as f32, p.y as f32, p.z as f32, n.x as f32, n.y as f32, n.z as f32,
                 ]);
             }
         }
@@ -364,13 +359,19 @@ fn tess_grid_face(
     sc: &mut Scratch,
     out: &mut Tessellation,
 ) -> bool {
-    (0..2).any(|rot| tess_grid_quad(solid, fid, es, sign, rot, sc, out))
+    if matches!(solid.faces[fid].surface, crate::geom::Surface::Plane { .. }) {
+        return false;
+    }
+    let Some(sides) = boundary::sides(solid, fid, es) else {
+        return false;
+    };
+    (0..2).any(|rot| tess_grid_quad(solid, fid, &sides, sign, rot, sc, out))
 }
 
 fn tess_grid_quad(
     solid: &crate::topo::Solid,
     fid: usize,
-    es: &EdgeSamples,
+    sides: &[Vec<Vec3>; 4],
     sign: f64,
     rot: usize,
     sc: &mut Scratch,
@@ -381,23 +382,10 @@ fn tess_grid_quad(
     if matches!(face.surface, Surface::Plane { .. }) {
         return false;
     }
-    let outer = solid.outer_edges(fid);
-    if solid.n_inners(fid) != 0 || outer.len() != 4 {
-        return false;
-    }
-
-    let at = |(e, fwd): (EdgeId, bool), i: usize| -> Vec3 {
-        let s = es.get(e);
-        if fwd { s[i] } else { s[s.len() - 1 - i] }
-    };
-    let (e0, e1, e2, e3) = (
-        outer[rot],
-        outer[(rot + 1) % 4],
-        outer[(rot + 2) % 4],
-        outer[(rot + 3) % 4],
-    );
-    let (m, n) = (es.get(e0.0).len(), es.get(e1.0).len());
-    if es.get(e2.0).len() != m || es.get(e3.0).len() != n || m < 2 || n < 2 {
+    let at = |e: usize, i: usize| -> Vec3 { sides[e][i] };
+    let (e0, e1, e2, e3) = (rot, (rot + 1) % 4, (rot + 2) % 4, (rot + 3) % 4);
+    let (m, n) = (sides[e0].len(), sides[e1].len());
+    if sides[e2].len() != m || sides[e3].len() != n || m < 2 || n < 2 {
         return false;
     }
 

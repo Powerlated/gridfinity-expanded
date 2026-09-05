@@ -62,6 +62,20 @@ pub fn boolean(a: &Solid, b: &Solid, operation: Operation) -> Result<Solid, Stri
     let a_bounds = Bounds::of(a)?;
     let b_bounds = Bounds::of(b)?;
     if a_bounds.interferes(b_bounds) {
+        let a_shells = shell_bounds(a);
+        let b_shells = shell_bounds(b);
+        if a_shells
+            .iter()
+            .all(|a| b_shells.iter().all(|b| a.separated(*b)))
+        {
+            return match operation {
+                Operation::Fuse => glue_disjoint(a, b),
+                Operation::Cut => Ok(a.clone()),
+                Operation::Common => {
+                    Err("boolean Common: disjoint shells have an empty result".into())
+                }
+            };
+        }
         return Err(format!(
             "boolean {operation:?}: interfering arguments require face splitting"
         ));
@@ -74,6 +88,31 @@ pub fn boolean(a: &Solid, b: &Solid, operation: Operation) -> Result<Solid, Stri
         Operation::Cut => Ok(a.clone()),
         Operation::Common => Err("boolean Common: disjoint arguments have an empty result".into()),
     }
+}
+
+/// Returns conservative vertex bounds per shell of an already validated solid.
+fn shell_bounds(solid: &Solid) -> Vec<Bounds> {
+    solid
+        .shells()
+        .iter()
+        .map(|shell| {
+            let mut min = Vec3::splat(f64::INFINITY);
+            let mut max = Vec3::splat(f64::NEG_INFINITY);
+            for &face in &shell.faces {
+                for &(edge, _) in solid.face_loops(face).flatten() {
+                    for vertex in [solid.edges[edge].v0, solid.edges[edge].v1] {
+                        min = min.min(solid.verts[vertex].point);
+                        max = max.max(solid.verts[vertex].point);
+                    }
+                }
+            }
+            assert!(
+                min.is_finite() && max.is_finite() && (0..3).all(|i| min[i] <= max[i]),
+                "a closed shell has finite ordered vertex bounds"
+            );
+            Bounds { min, max }
+        })
+        .collect()
 }
 
 /// Merge two solids which meet on one horizontal support plane. The two
@@ -92,6 +131,10 @@ fn fuse_touching_horizontal(a: &Solid, b: &Solid, ab: Bounds, bb: Bounds) -> Res
             "boolean Fuse: touching arguments do not share a horizontal support plane".into(),
         );
     };
+    assert!(
+        !ab.interferes(bb),
+        "contact fusion requires nonoverlapping argument interiors"
+    );
     let mut builder = Builder::new();
     let lower_caps = append_without_cap(&mut builder, lower, z, true)?;
     let upper_caps = append_without_cap(&mut builder, upper, z, false)?;
@@ -130,6 +173,17 @@ pub(crate) fn fuse_touching_horizontal_region(
     z: f64,
     exposed: &[Vec<Seg>],
 ) -> Result<Solid, String> {
+    fuse_touching_horizontal_bidirectional(upper, lower, z, exposed, &[])
+}
+
+/// Joins contact faces with separately classified upward and downward exposed regions.
+pub(crate) fn fuse_touching_horizontal_bidirectional(
+    upper: &Solid,
+    lower: &Solid,
+    z: f64,
+    exposed: &[Vec<Seg>],
+    upward: &[Vec<Seg>],
+) -> Result<Solid, String> {
     let mut builder = Builder::new();
     append_without_cap(&mut builder, lower, z, true)?;
     append_without_cap(&mut builder, upper, z, false)?;
@@ -138,6 +192,12 @@ pub(crate) fn fuse_touching_horizontal_region(
         let holes: Vec<_> = holes.iter().map(|one| ring(&mut builder, one, z)).collect();
         let refs: Vec<_> = holes.iter().collect();
         cap(&mut builder, z, false, &outer, &refs);
+    }
+    for (outer, holes) in crate::slab::group_loops(upward) {
+        let outer = ring(&mut builder, &outer, z);
+        let holes: Vec<_> = holes.iter().map(|one| ring(&mut builder, one, z)).collect();
+        let refs: Vec<_> = holes.iter().collect();
+        cap(&mut builder, z, true, &outer, &refs);
     }
     let result = builder.build();
     result

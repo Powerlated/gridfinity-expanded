@@ -378,3 +378,83 @@ fn the_number_of_functions_that_assert_nothing_only_falls() {
         stale.len()
     );
 }
+
+/// Production model code can name feature shapes, but cannot import kernel topology.
+#[test]
+fn model_uses_features_instead_of_brep_topology() {
+    #[derive(Default)]
+    struct Boundary {
+        forbidden: Vec<String>,
+    }
+    impl Boundary {
+        fn check(&mut self, path: &[String]) {
+            if path.first().is_some_and(|p| p == "gridfinity_brep")
+                && path.get(1).is_some_and(|p| {
+                    matches!(p.as_str(), "topo" | "geom" | "program" | "slab" | "*")
+                })
+            {
+                self.forbidden.push(path.join("::"));
+            }
+        }
+        fn import(&mut self, tree: &syn::UseTree, prefix: &mut Vec<String>) {
+            match tree {
+                syn::UseTree::Path(p) => {
+                    prefix.push(p.ident.to_string());
+                    self.import(&p.tree, prefix);
+                    prefix.pop();
+                }
+                syn::UseTree::Group(g) => {
+                    for item in &g.items {
+                        self.import(item, prefix);
+                    }
+                }
+                syn::UseTree::Name(n) => {
+                    prefix.push(n.ident.to_string());
+                    self.check(prefix);
+                    prefix.pop();
+                }
+                syn::UseTree::Rename(n) => {
+                    prefix.push(n.ident.to_string());
+                    self.check(prefix);
+                    prefix.pop();
+                }
+                syn::UseTree::Glob(_) => {
+                    prefix.push("*".into());
+                    self.check(prefix);
+                    prefix.pop();
+                }
+            }
+        }
+    }
+    impl<'ast> Visit<'ast> for Boundary {
+        fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+            if !is_cfg_test(&item.attrs) {
+                syn::visit::visit_item_mod(self, item);
+            }
+        }
+        fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+            self.import(&item.tree, &mut Vec::new());
+        }
+        fn visit_path(&mut self, path: &'ast syn::Path) {
+            self.check(
+                &path
+                    .segments
+                    .iter()
+                    .map(|s| s.ident.to_string())
+                    .collect::<Vec<_>>(),
+            );
+            syn::visit::visit_path(self, path);
+        }
+    }
+    for (name, path) in sources() {
+        let source = std::fs::read_to_string(path).expect("model source is readable");
+        let ast = syn::parse_file(&source).expect("model source parses");
+        let mut boundary = Boundary::default();
+        boundary.visit_file(&ast);
+        assert!(
+            boundary.forbidden.is_empty(),
+            "{name} imports kernel internals: {:?}",
+            boundary.forbidden
+        );
+    }
+}

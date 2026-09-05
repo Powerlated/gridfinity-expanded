@@ -6,18 +6,21 @@
 //! repro printer, so an invariant added here is immediately enforced by every
 //! profile that enables the feature it covers.
 
+use gridfinity_brep::geom::Surface;
+use gridfinity_brep::mesh::Mesh;
 use gridfinity_model::gridfinity::{
     self, BinSlope, GRID_PITCH, InnerWall, LogicalBin, Mode, Params, SlopeDir, rect_cells,
 };
-use gridfinity_brep::geom::Surface;
-use gridfinity_brep::mesh::Mesh;
-use gridfinity_brep::program::BlendReport;
+#[path = "support/features.rs"]
+mod features;
+use features::Blends;
+use gridfinity_brep::Shape as Solid;
 use gridfinity_brep::tess::tessellate;
 use gridfinity_model::layout::{
     Axis, GridCell, GridEdge, Orientation, SplitLine, effective_walls, internal_edges,
     partition_cells, perimeter_edges,
 };
-use gridfinity_model::{Solid, audit, tessellation_leaks};
+use gridfinity_model::{audit, tessellation_leaks};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashSet};
 use std::panic::{AssertUnwindSafe, PanicHookInfo, catch_unwind};
@@ -494,6 +497,7 @@ fn catching(f: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
 }
 
 fn sound(solid: &Solid, what: &str) -> Result<(), String> {
+    let solid = solid.as_solid();
     solid
         .validate()
         .map_err(|e| format!("{what}validate: {e}"))?;
@@ -517,7 +521,7 @@ fn sound(solid: &Solid, what: &str) -> Result<(), String> {
 }
 
 fn mesh_volume(solid: &Solid) -> f64 {
-    let mesh = tessellate(solid, TESS_SEGS).to_mesh();
+    let mesh = tessellate(solid.as_solid(), TESS_SEGS).to_mesh();
     let mut v = 0.0f64;
     for [a, b, c] in mesh.triangles() {
         v += a.dot(b.cross(c)) as f64;
@@ -638,7 +642,7 @@ fn pieces_of(c: &Case) -> Vec<Vec<GridCell>> {
     }
 }
 
-/// The height of every bin's cavity floor. `plan_piece` takes it from these two
+/// The height of every bin's cavity floor. the feature builder takes it from these two
 /// constants unconditionally, so a face at that z is a floor and nothing else
 /// in the model is.
 const FLOOR_Z: f64 = gridfinity::BASE_TOTAL_HEIGHT + gridfinity::FLOOR_THICKNESS;
@@ -660,11 +664,12 @@ const NORMAL_TOL: f64 = 1e-3;
 /// unblended wall meets the floor at a right angle. So an edge of a floor face
 /// is rounded exactly when the face on its far side has `|n . Z| = 1` there.
 ///
-/// Reading the solid rather than the `BlendReport` is what makes two builds of
+/// Reading the solid rather than the measured fillet counts is what makes two builds of
 /// two *different* bins comparable at all: `EdgeId`s do not survive a change to
 /// the input, and the counts in the report do not say which compartment lost
 /// what.
 fn floor_fillet_coverage(solid: &Solid) -> (usize, usize) {
+    let solid = solid.as_solid();
     let ef = solid.edge_faces();
     let (mut floors, mut sharp) = (0, 0);
     for fid in 0..solid.faces.len() {
@@ -695,7 +700,7 @@ fn floor_fillet_coverage(solid: &Solid) -> (usize, usize) {
 ///
 /// `FILLET_FAILED` alone cannot see this. It holds the model to the blends it
 /// *asked for*, and the loss happens one step earlier: whatever leaves the
-/// cavity loop with sharp corners also stops `plan_piece` asking, and a report
+/// cavity loop with sharp corners also stops the feature builder asking, and a report
 /// of 0 requested / 0 refused is perfectly clean. So the same bin is built
 /// again with `open_edges` cleared and the two are compared by
 /// `floor_fillet_coverage`, **per floor face**: a compartment the closed bin
@@ -708,16 +713,16 @@ fn floor_fillet_coverage(solid: &Solid) -> (usize, usize) {
 /// A bin with no wall left standing is exempt: there is nothing for a floor
 /// fillet to roll against.
 ///
-/// The report is compared as well as the solid, because `is_clean()` is
-/// **vacuously true at zero requested**: a change that stops `plan_piece`
+/// The report is compared as well as the solid, because a successful build is
+/// **vacuously true at zero requested**: a change that stops the feature builder
 /// asking for the fillet altogether scores better on `FILLET_FAILED` than one
 /// that asks and is refused, so tuning the model against that gate alone
-/// rewards deleting the blend request. `made()` is what a user would see, and
+/// rewards deleting the blend request. The completed-edge count records what the kernel applied, and
 /// it may not fall to nothing on a bin whose closed build rounds anything.
 fn opening_keeps_the_fillet(
     c: &Case,
     opened: &Solid,
-    opened_blends: &BlendReport,
+    opened_blends: &Blends,
 ) -> Result<(), String> {
     if c.params.open_edges.is_empty() {
         return Ok(());
@@ -733,17 +738,17 @@ fn opening_keeps_the_fillet(
     }
     let mut closed = c.params.clone();
     closed.open_edges.clear();
-    let Ok((before, before_blends)) = gridfinity::try_build_reporting(&closed) else {
+    let Ok((before, before_blends)) = features::build(&closed) else {
         return Ok(());
     };
-    if before_blends.made() > 0 && opened_blends.made() == 0 {
+    if before_blends.made > 0 && opened_blends.made == 0 {
         return Err(format!(
             "{OPENING_LOSES_FILLET}: {} opening(s) left the bin asking for {} blend(s) where \
              the same bin closed asks for {} and lands {}, though {} wall(s) still stand",
             c.params.open_edges.len(),
             opened_blends.requested,
             before_blends.requested,
-            before_blends.made(),
+            before_blends.made,
             walls.walled.len()
         ));
     }
@@ -781,36 +786,19 @@ fn check(c: &Case) -> Result<(), String> {
 
         let pieces = pieces_of(c);
 
-        // A whole-bin profile goes through the product's own entry point, which
-        // also covers Baseplate mode; a split profile needs the one bin solid
-        // every piece is carved off.
-        let (whole, blends) = if pieces.is_empty() {
-            gridfinity::try_build_reporting(&c.params).map_err(|e| format!("build error: {e}"))?
-        } else {
-            gridfinity::build_bin_solid_reporting(&c.params, &bin.cells, bin.slope, &bin.pockets)
-                .map_err(|e| format!("build error: {e}"))?
-        };
-        // On a split profile the whole solid's failures are prefixed `whole `,
-        // so a pre-existing model defect never reads as a split defect.
+        let mut params = c.params.clone();
+        if !pieces.is_empty() {
+            params.mode = Mode::Bin;
+            params.bins = vec![bin.clone()];
+        }
+        let (whole, blends) = features::build(&params).map_err(|e| format!("build error: {e}"))?;
         sound(&whole, if pieces.is_empty() { "" } else { "whole " })?;
-
-        // A fillet that does not land is a failure, not a degradation. The
-        // model's own policy is the opposite -- `fillet_best_effort` would
-        // rather leave a corner sharp than fail the build, so the user gets an
-        // unrounded part and no error -- and that policy is exactly what a
-        // fuzzer must not adopt: every profile here holds the model to every
-        // blend it asked for.
-        if !blends.is_clean() {
+        if blends.made != blends.requested {
             return Err(format!(
-                "{FILLET_FAILED}: of {} blend(s) the model asked for, {} matched no edge \
-                 and {} were refused -- {}",
-                blends.requested,
-                blends.unresolved,
-                blends.dropped.len(),
-                blends.refusal.as_deref().unwrap_or("no reason recorded")
+                "{FILLET_FAILED}: {} requested blends, {} completed",
+                blends.requested, blends.made
             ));
         }
-
         opening_keeps_the_fillet(c, &whole, &blends)?;
 
         if pieces.is_empty() {
@@ -821,13 +809,16 @@ fn check(c: &Case) -> Result<(), String> {
         let mut meshes: Vec<Mesh> = Vec::new();
         let mut carved = 0.0;
         for (i, piece) in pieces.iter().enumerate() {
-            let solid = match gridfinity::carve_to_cells(&whole, c.params.pitch, &bin.cells, piece) {
+            let solid = match gridfinity::carve_to_cells_features::<
+                gridfinity_model::kernel::AnalyticFeatures,
+            >(&whole, c.params.pitch, &bin.cells, piece)
+            {
                 Ok(s) => s,
                 Err(e) if e.contains(ENCLOSED_PIECE) => return Ok(()),
                 Err(e) => return Err(format!("carve piece {i}: {e}")),
             };
             sound(&solid, &format!("piece {i} "))?;
-            let mesh = tessellate(&solid, TESS_SEGS).to_mesh();
+            let mesh = tessellate(solid.as_solid(), TESS_SEGS).to_mesh();
 
             let islands = flood_parts(piece, &[]).len();
             let shells = mesh_parts(&mesh);
@@ -1207,7 +1198,7 @@ fn a_cavity_floor_is_rounded_exactly_when_the_model_filleted_it() {
             ..Params::rect(2, 2)
         };
         p.floor_fillet = fr;
-        floor_fillet_coverage(&gridfinity::try_build(&p).expect("2x2 bin builds"))
+        floor_fillet_coverage(&features::build(&p).expect("2x2 bin builds").0)
     };
     let d = Params::default();
     assert!(d.floor_fillet > 0.0, "the default bin must want a fillet");

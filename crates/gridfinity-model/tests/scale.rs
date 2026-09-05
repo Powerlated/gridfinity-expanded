@@ -1,11 +1,20 @@
+//! Analytic feature construction and tessellation timing on growing bin fixtures.
+
 #[global_allocator]
 static MI: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use gridfinity_model::gridfinity::{LogicalBin, Params, try_build};
 use gridfinity_brep::tess::tessellate;
+use gridfinity_model::gridfinity::{LogicalBin, Params};
 use gridfinity_model::layout::GridCell;
 use std::time::Instant;
 
+/// Builds analytic features, exposing topology for tessellation timing.
+fn try_build(params: &Params) -> Result<gridfinity_brep::topo::Solid, String> {
+    gridfinity_model::gridfinity::try_build_features::<gridfinity_model::kernel::AnalyticFeatures>(
+        params,
+    )
+    .map(gridfinity_brep::Shape::into_solid)
+}
 fn blob(w: i32, h: i32) -> Vec<GridCell> {
     let mut cells = Vec::new();
     let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
@@ -69,7 +78,7 @@ fn pipeline_bench() {
     let mut piped = f64::INFINITY;
     for _ in 0..3 {
         let t = Instant::now();
-        let (tx, rx) = sync_channel::<gridfinity_model::Solid>(1);
+        let (tx, rx) = sync_channel::<gridfinity_brep::topo::Solid>(1);
         let fs = frames.clone();
         let builder = std::thread::spawn(move || {
             for p in &fs {
@@ -195,7 +204,7 @@ fn build_bench() {
 
 #[test]
 #[ignore = "benchmark: cargo test --release --test scale -- --ignored --nocapture"]
-fn plan_bench() {
+fn feature_build_bench() {
     let (w, h) = match std::env::var("SCALE_WH") {
         Ok(s) => {
             let mut it = s.split('x').map(|v| v.parse().unwrap());
@@ -205,14 +214,14 @@ fn plan_bench() {
     };
     let p = params_for(blob(w, h), Params::default());
     let mut best = f64::INFINITY;
-    let mut ops = 0;
+    let mut faces = 0;
     for _ in 0..15 {
         let t = Instant::now();
-        let prog = gridfinity_model::gridfinity::program(&p);
+        let solid = try_build(&p).expect("feature build");
         best = best.min(t.elapsed().as_secs_f64() * 1e3);
-        ops = prog.steps.len();
+        faces = solid.faces.len();
     }
-    println!("\nplan best of 15 at {w}x{h}: {best:.3}ms for {ops} ops");
+    println!("\nfeature build best of 15 at {w}x{h}: {best:.3}ms for {faces} faces");
 }
 
 #[test]

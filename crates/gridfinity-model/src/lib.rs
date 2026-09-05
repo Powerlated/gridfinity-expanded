@@ -1,15 +1,11 @@
-//! Parametric Gridfinity bodies built unconditionally by Open CASCADE.
+//! Parametric Gridfinity bodies built through neutral analytic or OCCT features.
 
 pub mod gridfinity;
 pub mod kernel;
 pub mod layout;
 pub mod perf;
 pub mod printers;
-#[cfg(feature = "occt")]
 #[path = "subbin_native.rs"]
-pub mod subbin;
-#[cfg(not(feature = "occt"))]
-#[path = "subbin.rs"]
 pub mod subbin;
 
 pub use gridfinity::{Params, try_build_occt, try_build_pieces_occt};

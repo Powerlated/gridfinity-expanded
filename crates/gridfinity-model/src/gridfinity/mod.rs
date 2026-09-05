@@ -75,3 +75,9 @@ pub fn build(p: &Params) -> gridfinity_brep::Shape {
 pub fn try_build(p: &Params) -> Result<gridfinity_brep::Shape, String> {
     try_build_features::<crate::kernel::AnalyticFeatures>(p)
 }
+
+/// Builds printable pieces through the analytic feature kernel.
+#[cfg(not(feature = "occt"))]
+pub fn try_build_pieces(p: &Params) -> Result<Vec<AnalyticBinPiece>, String> {
+    try_build_pieces_features::<crate::kernel::AnalyticFeatures>(p)
+}

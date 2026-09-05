@@ -20,6 +20,12 @@ use gridfinity_brep::topo::Solid;
 use gridfinity_model::gridfinity::{self, InnerWall, Params};
 use std::collections::HashMap;
 
+/// Builds analytic features and exposes topology only to kernel tests.
+fn build(params: &Params) -> Solid {
+    gridfinity::try_build_features::<gridfinity_model::kernel::AnalyticFeatures>(params)
+        .expect("analytic features build the bin fixture")
+        .into_solid()
+}
 /// The plane `x = c`, facing +X.
 fn plane_x(c: f64) -> Surface {
     Surface::plane(Vec3::new(c, 0.0, 0.0), Vec3::X)
@@ -60,7 +66,7 @@ fn assert_mesh_closed(solid: &Solid) {
 #[test]
 fn every_bin_the_model_builds_is_already_oriented() {
     for p in [Params::rect(1, 1), Params::rect(3, 2)] {
-        let solid = gridfinity::build(&p);
+        let solid = build(&p);
         assert!(
             misoriented_loops(&solid).is_empty(),
             "the model must leave every loop material-consistent"
@@ -73,7 +79,7 @@ fn every_bin_the_model_builds_is_already_oriented() {
 /// the outer shell alone would have it backwards there.
 #[test]
 fn a_cavity_shell_is_the_part_that_needs_reorienting() {
-    let mut raw = gridfinity::build(&Params::rect(2, 1));
+    let mut raw = build(&Params::rect(2, 1));
     let all: Vec<u32> = (0..raw.faces.len()).flat_map(|f| raw.loop_ids(f)).collect();
     for lid in all {
         raw.reverse_loop(lid);
@@ -88,7 +94,7 @@ fn a_cavity_shell_is_the_part_that_needs_reorienting() {
 
 #[test]
 fn normalising_changes_no_geometry() {
-    let solid = gridfinity::build(&Params::rect(2, 1));
+    let solid = build(&Params::rect(2, 1));
     let before = volume_at(&solid, 16);
     let mut flipped = solid.clone();
     let all: Vec<u32> = (0..flipped.faces.len())
@@ -111,7 +117,17 @@ fn normalising_changes_no_geometry() {
 /// prune keeps everything the exact pass would.
 #[test]
 fn a_real_build_keeps_every_crossing_the_boxes_pruned() {
+    struct ResetPrune;
+    impl Drop for ResetPrune {
+        /// Restores ordinary crossing checks after either a successful fixture or a panic.
+        fn drop(&mut self) {
+            set_verify_prune(false);
+            gridfinity_sketch::region2d::set_verify_prune(false);
+        }
+    }
+    let _reset = ResetPrune;
     set_verify_prune(true);
+    gridfinity_sketch::region2d::set_verify_prune(true);
     for p in [
         Params::rect(1, 1),
         Params::rect(3, 2),
@@ -127,15 +143,14 @@ fn a_real_build_keeps_every_crossing_the_boxes_pruned() {
             ..Params::default()
         },
     ] {
-        gridfinity::build(&p);
+        build(&p);
     }
-    set_verify_prune(false);
 }
 
 #[test]
 fn cutting_a_bin_gives_two_watertight_halves_that_conserve_volume() {
     for cut in [21.0, 42.0, 50.0] {
-        let solid = gridfinity::build(&Params::rect(2, 1));
+        let solid = build(&Params::rect(2, 1));
         let plane = plane_x(cut);
         let lo = trim_half_space(&solid, &plane, Side::Negative)
             .unwrap_or_else(|e| panic!("x={cut} negative half: {e}"));
@@ -156,7 +171,7 @@ fn cutting_a_bin_gives_two_watertight_halves_that_conserve_volume() {
 
 #[test]
 fn a_cut_through_a_floor_fillet_keeps_the_blend_on_its_own_surface() {
-    let solid = gridfinity::build(&Params::rect(2, 1));
+    let solid = build(&Params::rect(2, 1));
     let plane = plane_x(21.0);
     for keep in [Side::Negative, Side::Positive] {
         let half = trim_half_space(&solid, &plane, keep).expect("half");
@@ -174,7 +189,9 @@ fn a_cut_through_a_floor_fillet_keeps_the_blend_on_its_own_surface() {
             let d = (v - *axis * v.dot(*axis)).length();
             assert!(
                 (d - radius).abs() < 0.05,
-                "a cylinder triangle sits {d} from the axis, not {radius}"
+                "a cylinder triangle sits {d} from the axis, not {radius}: face {}, base {base:?}, axis {axis:?}, vertices {:?}",
+                tess.face_of_tri[ti],
+                tri.pos
             );
         }
     }

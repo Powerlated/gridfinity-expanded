@@ -40,7 +40,7 @@ OCCT must credit the relevant OCCT class and vendored source path in an adjacent
 comment. Credit the idea; do not paste implementation code. Keep OCCT license and
 exception notices in `THIRD_PARTY_LICENSES.md` current.
 
-### Feature-kernel migration checkpoint (2026-09-04)
+### Feature-kernel migration checkpoint (2026-09-05)
 
 This migration is active and deliberately stops here in a compiling, inspectable
 state; it is **not complete**. Treat the worktree as authoritative and do not
@@ -62,7 +62,7 @@ restore the deleted model-side planner files.
   validation, disjoint assembly, planar cell classification, and horizontal
   same-domain contact fusion. The default 2x2 bin now builds validly through only
   neutral features, including its cavity fillet and four lofted feet.
-- Last verified command: `cargo check -p gridfinity-model
+- At the 2026-09-04 checkpoint, `cargo check -p gridfinity-model
   --no-default-features` passed after the planner disconnection. Immediately
   before that disconnection, the entire no-default-feature model suite passed
   (40 unit tests, 4 assertion tests, 1 non-ignored fuzz test, and 6 kernel-on-bin
@@ -70,16 +70,56 @@ restore the deleted model-side planner files.
   ignored. Re-run broad tests because the public no-OCCT `Solid` alias is now the
   opaque analytic `Shape` and old topology-oriented integration tests may need
   conversion to whole-shape assertions.
-- Resume with these concrete remaining items: route non-OCCT printable pieces
-  through `try_build_pieces_features`; convert `subbin.rs` to the generic feature
-  builder in `subbin_native.rs` and remove the topology version; finish analytic
-  Common/cutting cases exercised by piece carving and fastener bores; remove the
-  now-unused compatibility helpers/warnings; add a source gate forbidding model
-  imports of `gridfinity_brep::{topo,geom,program,slab}`; then run both complete
-  backend suites and the shared benchmark. The OCCT suite may first require
-  `cmake --preset occt-native` and
-  `cmake --build --preset occt-native-install` to populate
-  `target/occt-install/native`.
+- Non-OCCT printable pieces now route through `try_build_pieces_features`.
+  `subbin_native.rs` owns `build_subbin_features` and both backend entry points;
+  the topology builder `subbin.rs` is removed. All seven analytic insert fixtures
+  were retained, with topology inspection confined to tests. Production insert
+  construction asserts validity, one positive shell and the specified bounds.
+- The analytic kernel now decomposes a loft's constant final section into a
+  prism, retains its foundation for later cavity cuts, and classifies exposed
+  contact regions in both orientations. Convex straight-sided prism Common
+  uses exact half-space cuts. A split-bin regression holds shell count and volume
+  conservation. The model's AST gate forbids production imports of
+  `gridfinity_brep::{topo,geom,program,slab}`.
+- `fuzz.rs`, `scale.rs` and `kernel_on_a_bin.rs` now compile in both feature
+  configurations and explicitly exercise analytic feature construction. Their
+  fixtures remain. `tests/support/features.rs` counts actual requested/completed
+  fillets; failures propagate, with a regression distinguishing successful,
+  absent and refused requests. Topology access stays inside integration tests.
+  The obsolete planner benchmark now measures feature construction on the same
+  fixture. Prune verification enables both brep and sketch checks and resets on
+  panic.
+- `gridfinity-brep/src/tess_boundary.rs` groups collinear straight boundary
+  edges into four grid sides while retaining every shared edge sample. A cavity
+  cylinder split into six edges by feature booleans previously fell through to
+  polygon triangulation, giving triangle-centroid radius 1.9246 instead of
+  2.55 mm. The existing cut-bin surface-distance regression now passes unchanged
+  at its 0.05 mm tolerance.
+- Resume with the free-form wall fillet junction, remaining analytic Common/
+  cutting cases (concave piece tools and fastener bores), and unused compatibility
+  helpers/warnings. `a_real_build_keeps_every_crossing_the_boxes_pruned` remains
+  red: wall `(90,30)->(40,50)`, width 3 mm, has a 111.8014-degree blend-chain
+  corner whose two ball centres disagree by 5.801 mm. The kernel only reconciles
+  tangent chain joins. Do not drop this fixture, relax agreement, or substitute
+  best-effort fillets to get green.
+- The native OCCT install is now populated by successful `cmake --preset
+  occt-native` and `cmake --build --preset occt-native-install` runs.
+  Targeted checks passed: 41 no-default-feature model library tests, 46 OCCT
+  model library tests, and all five model AST/source-boundary checks for both
+  configurations. `cargo build --release --workspace` passed. The combined
+  brep/model/project `--lib --test asserts --no-fail-fast` gate passed (127/46/53
+  library tests and 4/5/4 AST checks), and the OCCT/XT suites passed (15/27 tests).
+  The shared benchmark with three repetitions passed: analytic mean build
+  5.488 ms, OCCT 120.128 ms; tessellation 1.473/38.322 ms. These are workload
+  measurements, not an alternating before/after performance comparison.
+  `cargo test --release --workspace --no-fail-fast` now compiles and runs all
+  targets; only the free-form wall test above fails (five other kernel-on-bin
+  tests pass). The complete no-default-feature model command has the same sole
+  failure; 41 library, 5 AST and 2 non-ignored fuzz/instrumentation tests pass.
+  Current logs are in `target/continue-*.log`; earlier logs in `target/resume-*.log`.
+  Ignored fuzz campaigns, ignored export-import ladders, and browser/visual
+  validation were not run. Complete backend suites remain required before
+  declaring the migration complete.
 
 ## Structure
 

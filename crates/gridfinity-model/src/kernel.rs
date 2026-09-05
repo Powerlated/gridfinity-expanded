@@ -388,4 +388,30 @@ mod tests {
             .expect("feature-only analytic bin");
         assert!(body.is_valid().expect("validity"));
     }
+
+    #[test]
+    fn analytic_piece_features_conserve_a_split_bin() {
+        use crate::layout::{Axis, SplitLine};
+        let mut params = Params::rect(2, 1);
+        params.bins[0].split_lines.push(SplitLine {
+            axis: Axis::X,
+            index: 1,
+        });
+        let whole =
+            crate::gridfinity::try_build_features::<AnalyticFeatures>(&params).expect("whole bin");
+        let pieces = crate::gridfinity::try_build_pieces_features::<AnalyticFeatures>(&params)
+            .expect("split pieces");
+        assert_eq!(pieces.len(), 2, "one split produces two printable pieces");
+        let volume: f64 = pieces
+            .iter()
+            .map(|p| {
+                assert_eq!(p.solid.shell_count().expect("shell count"), 1);
+                p.solid.volume().expect("piece volume")
+            })
+            .sum();
+        assert!(
+            (volume - whole.volume().expect("whole volume")).abs() < 0.05,
+            "piece volumes conserve the finished bin"
+        );
+    }
 }

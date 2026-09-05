@@ -56,6 +56,7 @@ pub struct Shape {
     join_plane: Option<JoinPlane>,
     top_region: Option<(f64, Vec<Vec<Seg>>)>,
     composite: bool,
+    foundation: Option<Box<Shape>>,
 }
 
 #[derive(Clone, Debug)]
@@ -125,6 +126,7 @@ impl Shape {
             join_plane: None,
             top_region: None,
             composite: false,
+            foundation: None,
         }
     }
 
@@ -165,6 +167,7 @@ impl Shape {
             }),
             top_region: Some((z + dz, profile.loops.clone())),
             composite: false,
+            foundation: None,
         })
     }
 
@@ -180,6 +183,18 @@ impl Shape {
             return Err(
                 "the analytic loft currently accepts one outer loop per section".to_string(),
             );
+        }
+        if sections.len() > 2 {
+            let last = sections.len() - 1;
+            if sections[last - 1].0 == sections[last].0 {
+                let lower = Self::loft(&sections[..last])?;
+                let upper = Self::prism(
+                    sections[last].0,
+                    sections[last - 1].1,
+                    sections[last].1 - sections[last - 1].1,
+                )?;
+                return upper.boolean(&lower, Boolean::Fuse);
+            }
         }
         let sketches: Vec<Sketch> = sections
             .iter()
@@ -197,6 +212,7 @@ impl Shape {
             join_plane: None,
             top_region: Some((top.1, top.0.loops.clone())),
             composite: false,
+            foundation: None,
         })
     }
 
@@ -217,6 +233,13 @@ impl Shape {
     /// OCCT `BRepAlgoAPI_BooleanOperation`; design credit:
     /// `vendor/occt/src/ModelingAlgorithms/TKBO/BRepAlgoAPI/BRepAlgoAPI_BooleanOperation.hxx`.
     pub fn boolean(&self, other: &Self, operation: Boolean) -> Result<Self, String> {
+        if operation == Boolean::Common {
+            if let Some(PlanarCsg::Prism { profile, z, dz }) = &other.planar {
+                if let Some(result) = intersect_convex_prism(self, profile, *z, *dz)? {
+                    return Ok(result);
+                }
+            }
+        }
         let operation = match operation {
             Boolean::Cut => Operation::Cut,
             Boolean::Fuse => Operation::Fuse,
@@ -381,6 +404,7 @@ impl Shape {
             join_plane: self.join_plane.clone(),
             top_region: self.top_region.clone(),
             composite: self.composite,
+            foundation: self.foundation.clone(),
         })
     }
 
@@ -419,6 +443,60 @@ impl Shape {
         };
         Ok(crate::tess::tessellate(&self.solid, segments).to_mesh())
     }
+}
+
+/// Intersects a body with a convex straight-sided prism using its exact support planes.
+/// Curved, concave and holed profiles return `None` for another boolean classifier.
+fn intersect_convex_prism(
+    object: &Shape,
+    profile: &Profile,
+    z: f64,
+    dz: f64,
+) -> Result<Option<Shape>, String> {
+    if profile.loops.len() != 1
+        || profile.loops[0]
+            .iter()
+            .any(|s| !matches!(s, Seg::Line { .. }))
+    {
+        return Ok(None);
+    }
+    let segments = &profile.loops[0];
+    let sign = crate::sketch::loop_area(segments).signum();
+    let mut planes = Vec::new();
+    for segment in segments {
+        let a = segment.start();
+        let d = segment.end() - a;
+        let normal = Vec3::new(d.y * sign, -d.x * sign, 0.0).normalize();
+        let origin = Vec3::new(a.x, a.y, z);
+        if segments
+            .iter()
+            .any(|s| normal.dot(Vec3::new(s.start().x, s.start().y, z) - origin) > 1e-8)
+        {
+            return Ok(None);
+        }
+        planes.push((origin, normal));
+    }
+    planes.extend([
+        (Vec3::new(0.0, 0.0, z), -Vec3::Z),
+        (Vec3::new(0.0, 0.0, z + dz), Vec3::Z),
+    ]);
+    let mut result = object.clone();
+    for (origin, normal) in planes {
+        assert!(
+            (normal.length_squared() - 1.0).abs() < 1e-12,
+            "a prism support normal must have unit length"
+        );
+        if result
+            .solid
+            .verts
+            .iter()
+            .all(|v| normal.dot(v.point - origin) <= 1e-8)
+        {
+            continue;
+        }
+        result = result.cut_half_space(origin.to_array(), normal.to_array())?;
+    }
+    Ok(Some(result))
 }
 
 fn surface_radius(surface: &Surface) -> Option<f64> {
@@ -474,9 +552,12 @@ fn planar_boolean(
         }),
         top_region: Some((heights[heights.len() - 1], top_region_value)),
         composite: false,
+        foundation: None,
     })
 }
 
+/// Joins bodies whose retained contact regions lie on the same horizontal plane.
+/// The result retains all lower shells for subsequent cuts above that plane.
 fn same_domain_fuse(upper: &Shape, lower: &Shape) -> Result<Option<Shape>, String> {
     let (Some(join), Some((top_z, top))) = (&upper.join_plane, &lower.top_region) else {
         return Ok(None);
@@ -487,15 +568,34 @@ fn same_domain_fuse(upper: &Shape, lower: &Shape) -> Result<Option<Shape>, Strin
     let exposed = crate::region2d::region_difference(&join.exposed, top);
     let solid =
         boolean::fuse_touching_horizontal_region(&upper.solid, &lower.solid, join.z, &exposed)?;
+    let foundation = if let Some(previous) = &upper.foundation {
+        let mut combined = Shape::from_solid(boolean::boolean(
+            &previous.solid,
+            &lower.solid,
+            Operation::Fuse,
+        )?);
+        let previous_top = &previous
+            .top_region
+            .as_ref()
+            .expect("a foundation has a top region")
+            .1;
+        combined.top_region = Some((join.z, crate::region2d::region_union(previous_top, top)));
+        combined
+    } else {
+        lower.clone()
+    };
     Ok(Some(Shape {
         solid,
         planar: upper.planar.clone(),
         join_plane: Some(JoinPlane { z: join.z, exposed }),
         top_region: upper.top_region.clone(),
         composite: true,
+        foundation: Some(Box::new(foundation)),
     }))
 }
 
+/// Cuts a composite body's planar upper region while preserving its lower foundation.
+/// Tools extending below the contact plane require another classifier and return an error.
 fn composite_planar_boolean(
     object: &Shape,
     tool: &Shape,
@@ -507,19 +607,40 @@ fn composite_planar_boolean(
         operation,
     )?;
     let join = object.join_plane.as_ref().expect("checked join plane");
-    let foundation = split::trim_half_space(
-        &object.solid,
-        &Surface::plane(Vec3::new(0.0, 0.0, join.z), Vec3::Z),
-        Side::Negative,
+    let foundation = object
+        .foundation
+        .as_ref()
+        .expect("a composite retains its lower body");
+    let tool_bounds = tool.bounds()?;
+    if operation != Operation::Cut || tool_bounds.min[2] < join.z - 1e-8 {
+        return Err("composite boolean requires classification below the join plane".into());
+    }
+    let lower_top = &foundation
+        .top_region
+        .as_ref()
+        .expect("foundation has a top region")
+        .1;
+    let upper_bottom = &upper
+        .join_plane
+        .as_ref()
+        .expect("classified upper has a bottom region")
+        .exposed;
+    let down = crate::region2d::region_difference(upper_bottom, lower_top);
+    let up = crate::region2d::region_difference(lower_top, upper_bottom);
+    let solid = boolean::fuse_touching_horizontal_bidirectional(
+        &upper.solid,
+        &foundation.solid,
+        join.z,
+        &down,
+        &up,
     )?;
-    let solid =
-        boolean::fuse_touching_horizontal_region(&upper.solid, &foundation, join.z, &join.exposed)?;
     Ok(Shape {
         solid,
         planar: upper.planar,
         join_plane: object.join_plane.clone(),
         top_region: upper.top_region,
         composite: true,
+        foundation: object.foundation.clone(),
     })
 }
 
