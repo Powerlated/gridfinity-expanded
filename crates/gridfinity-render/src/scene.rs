@@ -1,3 +1,5 @@
+//! Studio lighting, material response and scene-relative floor and shadow geometry shared by renderer and shaders.
+
 use glam::{Mat4, Vec3};
 
 pub const ENV_SKY: Vec3 = Vec3::new(0.44, 0.47, 0.54);
@@ -16,11 +18,11 @@ pub const MATERIAL_ROUGHNESS: f32 = 0.40;
 pub const MATERIAL_F0: f32 = 0.04;
 
 pub const FLOOR_ALBEDO: Vec3 = Vec3::new(0.0180, 0.0188, 0.0225);
-pub const FLOOR_ROUGHNESS: f32 = 0.22;
+pub const FLOOR_ROUGHNESS: f32 = 0.34;
 pub const FLOOR_RADIUS_MULTIPLE: f32 = 7.0;
 pub const FLOOR_FADE_FRACTION: f32 = 0.35;
 
-pub const REFLECTION_STRENGTH: f32 = 0.85;
+pub const REFLECTION_STRENGTH: f32 = 0.70;
 pub const REFLECTION_GLOSS_RADIUS: f32 = 2.0;
 
 pub const FLOOR_GRAZING_FADE_START: f32 = 0.0;

@@ -266,8 +266,8 @@ impl Editor {
                 painter.rect(
                     canvas.cell_rect(gx, gy).shrink(1.5),
                     CornerRadius::same(2),
-                    theme::DARK_6,
-                    Stroke::new(1.0, theme::DARK_4),
+                    theme::color(painter.ctx(), theme::DARK_6),
+                    Stroke::new(1.0, theme::color(painter.ctx(), theme::DARK_4)),
                     StrokeKind::Inside,
                 );
             }
@@ -298,7 +298,7 @@ impl Editor {
                             .cell_rect(fx.floor() as i32, fy.floor() as i32)
                             .shrink(1.5),
                         CornerRadius::same(2),
-                        Stroke::new(1.0, theme::DARK_2),
+                        Stroke::new(1.0, theme::color(painter.ctx(), theme::DARK_2)),
                         StrokeKind::Inside,
                     );
                 }
@@ -327,7 +327,11 @@ impl Editor {
         for e in perimeter_edges(&all) {
             let lit = hovered == Some(e);
             if p.open_edges.contains(&e) {
-                let color = if lit { theme::DARK_1 } else { theme::DARK_2 };
+                let color = if lit {
+                    theme::color(painter.ctx(), theme::DARK_1)
+                } else {
+                    theme::color(painter.ctx(), theme::DARK_2)
+                };
                 widgets::dashed_line(
                     painter,
                     canvas.edge_pts(&e),
@@ -336,12 +340,19 @@ impl Editor {
                     5.0,
                 );
             } else {
-                let color = if lit { theme::GRAY_3 } else { theme::GRAY_5 };
+                let color = if lit {
+                    theme::color(painter.ctx(), theme::GRAY_3)
+                } else {
+                    theme::color(painter.ctx(), theme::GRAY_5)
+                };
                 painter.line_segment(canvas.edge_pts(&e), Stroke::new(5.0, color));
             }
         }
         for e in &p.divider_edges {
-            painter.line_segment(canvas.edge_pts(e), Stroke::new(4.0, theme::TEAL));
+            painter.line_segment(
+                canvas.edge_pts(e),
+                Stroke::new(4.0, theme::color(painter.ctx(), theme::TEAL)),
+            );
         }
         for w in &p.inner_walls {
             let px = (w.width.max(0.4) as f32 / PITCH * canvas.cell).max(2.5);
@@ -350,19 +361,19 @@ impl Editor {
                     canvas.mm_to_pixel(w.x1, w.y1),
                     canvas.mm_to_pixel(w.x2, w.y2),
                 ],
-                Stroke::new(px, theme::TEAL),
+                Stroke::new(px, theme::color(painter.ctx(), theme::TEAL)),
             );
         }
         if let (Some(a), Some(b)) = (self.drag_start, self.drag_now) {
             widgets::dashed_line(
                 painter,
                 [a, b],
-                Stroke::new(3.0, theme::TEAL_LIGHT),
+                Stroke::new(3.0, theme::color(painter.ctx(), theme::TEAL_LIGHT)),
                 5.0,
                 4.0,
             );
             for end in [a, b] {
-                painter.circle_filled(end, 4.0, theme::TEAL_PALE);
+                painter.circle_filled(end, 4.0, theme::color(painter.ctx(), theme::TEAL_PALE));
             }
         }
     }
@@ -391,19 +402,25 @@ impl Editor {
             }
             let lit = hovered == Some(sl);
             let stroke = if lit {
-                Stroke::new(2.0, theme::YELLOW)
+                Stroke::new(2.0, theme::color(painter.ctx(), theme::YELLOW))
             } else {
-                Stroke::new(1.0, theme::DARK_2)
+                Stroke::new(1.0, theme::color(painter.ctx(), theme::DARK_2))
             };
             widgets::dashed_line(painter, canvas.split_pts(sl, b), stroke, 2.0, 5.0);
         }
         for sl in &bin.split_lines {
             let pts = canvas.split_pts(*sl, b);
-            widgets::dashed_line(painter, pts, Stroke::new(3.0, theme::YELLOW), 7.0, 4.0);
+            widgets::dashed_line(
+                painter,
+                pts,
+                Stroke::new(3.0, theme::color(painter.ctx(), theme::YELLOW)),
+                7.0,
+                4.0,
+            );
             painter.circle_filled(
                 Pos2::new((pts[0].x + pts[1].x) / 2.0, (pts[0].y + pts[1].y) / 2.0),
                 4.0,
-                theme::YELLOW,
+                theme::color(painter.ctx(), theme::YELLOW),
             );
         }
     }

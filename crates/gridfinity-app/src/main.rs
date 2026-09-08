@@ -19,11 +19,14 @@ mod editor;
 mod explode;
 mod export;
 mod grouping;
+mod icons;
 mod input;
+mod material;
 mod optimize;
 mod report;
 mod settings;
 mod sidebar;
+mod squircle;
 mod theme;
 mod viewport;
 mod widgets;
@@ -83,8 +86,6 @@ struct BinError {
     bin: usize,
     msg: String,
 }
-
-
 
 #[cfg(feature = "occt")]
 fn shaded_occt(shape: &gridfinity_occt::Shape, rgb: u32, bad: bool) -> Result<Vec<f32>, String> {
@@ -194,14 +195,10 @@ fn object_box_vertices(boxes: &[optimize::ObjectBox], params: &Params, gaps: boo
             };
             #[cfg(feature = "occt")]
             let mut verts = {
-                let solid = gridfinity_occt::Shape::box_solid(
-                    max.x - min.x,
-                    max.y - min.y,
-                    max.z - min.z,
-                )
-                .expect("a positive object box builds");
-                shaded_occt(&solid, OBJECT_WHITE, !b.fits)
-                    .expect("an OCCT object box tessellates")
+                let solid =
+                    gridfinity_occt::Shape::box_solid(max.x - min.x, max.y - min.y, max.z - min.z)
+                        .expect("a positive object box builds");
+                shaded_occt(&solid, OBJECT_WHITE, !b.fits).expect("an OCCT object box tessellates")
             };
             #[cfg(feature = "occt")]
             let shift = explosion.shift(part.col, part.row)
@@ -514,8 +511,6 @@ fn scene_labels(
     out
 }
 
-
-
 pub(crate) fn catch<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
@@ -533,7 +528,6 @@ pub(crate) fn catch<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, Strin
         }
     }
 }
-
 
 /// Every bin of `p` as preview vertices, with the split bodies standing apart
 /// when `gaps` and abutting as printed when not -- the viewport's *Show gaps*
@@ -654,7 +648,9 @@ fn window(initial: Option<optimize::View>) -> eframe::Result<()> {
         run_and_return: !cfg!(target_os = "emscripten"),
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1200.0, 760.0])
-            .with_title("Gridfinity Parametric — analytic B-rep CAD"),
+            .with_min_inner_size(theme::WINDOW_MIN_SIZE)
+            .with_decorations(false)
+            .with_title("Gridfinity Expanded"),
         ..Default::default()
     };
     eframe::run_native(
@@ -751,9 +747,39 @@ struct App {
     errors: Vec<BinError>,
 }
 
+/// Asks the compositor to round the undecorated window's corners and draw its
+/// system shadow, which is what an app with no title bar of its own otherwise
+/// gives up. A platform without that request keeps square corners.
+#[cfg(not(target_arch = "wasm32"))]
+fn round_window_corners(cc: &eframe::CreationContext<'_>) {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let Ok(handle) = cc.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::Win32(window) = handle.as_raw() else {
+            return;
+        };
+        let preference = windows_sys::Win32::Graphics::Dwm::DWMWCP_ROUND;
+        unsafe {
+            windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+                window.hwnd.get() as windows_sys::Win32::Foundation::HWND,
+                windows_sys::Win32::Graphics::Dwm::DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                std::ptr::from_ref(&preference).cast(),
+                size_of_val(&preference) as u32,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = cc;
+}
+
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, initial: Option<optimize::View>) -> App {
         theme::apply(&cc.egui_ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        round_window_corners(cc);
         let state = cc
             .wgpu_render_state
             .as_ref()
@@ -1093,21 +1119,66 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let mut changed = false;
         let mut dbg_changed = false;
+        material::install(ui.ctx(), &self.gpu, &self.renderer);
+        ui.visuals_mut().override_text_color = Some(theme::color(ui.ctx(), theme::TEXT));
+        ui.painter().rect_filled(
+            ui.max_rect(),
+            egui::CornerRadius::ZERO,
+            theme::color(ui.ctx(), theme::DARK_8),
+        );
 
-        egui::Panel::top("header")
+        let header_material = widgets::reserve(ui);
+        let header = egui::Panel::top("header")
             .exact_size(theme::HEADER_HEIGHT)
+            .frame(
+                egui::Frame::new()
+                    .fill(egui::Color32::TRANSPARENT)
+                    .inner_margin(egui::Margin::symmetric(16, 8)),
+            )
             .show(ui, |ui| self.header(ui));
+        widgets::place(
+            ui,
+            header_material,
+            header.response.rect,
+            material::Glass::panel(ui.ctx())
+                .with_radius(0)
+                .flat(),
+        );
 
-        egui::Panel::left("sidebar")
+        let sidebar_material = widgets::reserve(ui);
+        let sidebar = egui::Panel::left("sidebar")
             .resizable(true)
+            .show_separator_line(false)
             .default_size(theme::SIDEBAR_WIDTH)
+            .frame(
+                egui::Frame::new()
+                    .fill(egui::Color32::TRANSPARENT)
+                    .corner_radius(egui::CornerRadius::same(theme::PANEL_RADIUS))
+                    .outer_margin(egui::Margin::same(theme::PANEL_INSET))
+                    .inner_margin(egui::Margin::same(14)),
+            )
             .show(ui, |ui| {
                 changed |= sidebar::panel(self, ui);
             });
+        widgets::place(
+            ui,
+            sidebar_material,
+            sidebar.response.rect.shrink(f32::from(theme::PANEL_INSET)),
+            material::Glass::panel(ui.ctx()),
+        );
 
-        egui::Panel::right("settings")
+        let settings_material = widgets::reserve(ui);
+        let settings = egui::Panel::right("settings")
             .resizable(true)
+            .show_separator_line(false)
             .default_size(theme::SETTINGS_WIDTH)
+            .frame(
+                egui::Frame::new()
+                    .fill(egui::Color32::TRANSPARENT)
+                    .corner_radius(egui::CornerRadius::same(theme::PANEL_RADIUS))
+                    .outer_margin(egui::Margin::same(theme::PANEL_INSET))
+                    .inner_margin(egui::Margin::same(14)),
+            )
             .show(ui, |ui| {
                 if self.debugger.is_shown() {
                     egui::ScrollArea::neither().show(ui, |ui| {
@@ -1117,6 +1188,12 @@ impl eframe::App for App {
                     changed |= settings::panel(self, ui);
                 }
             });
+        widgets::place(
+            ui,
+            settings_material,
+            settings.response.rect.shrink(f32::from(theme::PANEL_INSET)),
+            material::Glass::panel(ui.ctx()),
+        );
 
         if changed {
             self.dirty = true;
@@ -1128,6 +1205,8 @@ impl eframe::App for App {
         }
 
         egui::CentralPanel::default().show(ui, |ui| self.viewport(ui));
+        #[cfg(not(target_arch = "wasm32"))]
+        widgets::window_resize(ui);
     }
 
     fn on_exit(&mut self) {
@@ -1139,13 +1218,16 @@ impl App {
     /// The header strip: what the app is, which workspace is showing, and the
     /// two exports. `App.tsx`'s `AppShell.Header`, item for item.
     fn header(&mut self, ui: &mut egui::Ui) {
+        #[cfg(not(target_arch = "wasm32"))]
+        widgets::window_drag(ui);
         ui.horizontal_centered(|ui| {
+            #[cfg(not(target_arch = "wasm32"))]
+            widgets::window_controls(ui);
             ui.label(
-                egui::RichText::new("gridfinity-expanded")
+                egui::RichText::new("Gridfinity Expanded")
                     .strong()
                     .size(theme::FONT_SM)
-                    .extra_letter_spacing(0.5)
-                    .color(theme::TEXT_BRIGHT),
+                    .color(theme::color(ui.ctx(), theme::TEXT_BRIGHT)),
             );
             ui.add_space(12.0);
             let mut workspace = if self.debugger.is_shown() {
@@ -1161,14 +1243,24 @@ impl App {
                     (Workspace::Debugger, "Debugger"),
                 ],
                 false,
-            ) {
+            )
+            .changed()
+            {
                 self.debugger.set_shown(workspace == Workspace::Debugger);
                 self.dirty = true;
                 self.program_dirty = true;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .button("Copy config")
+                let mut dark = ui.visuals().dark_mode;
+                if widgets::segmented(ui, &mut dark, &[(false, "Light"), (true, "Dark")], false).changed()
+                {
+                    ui.ctx().set_theme(if dark {
+                        egui::ThemePreference::Dark
+                    } else {
+                        egui::ThemePreference::Light
+                    });
+                }
+                if widgets::toolbar_button(ui, icons::Icon::Copy, "Copy config")
                     .on_hover_text(
                         "The bin as a Rust `Params` literal, plus what the fillets did to it. \
                          Goes to the clipboard, and optionally to a file. Paste it into a test \
@@ -1179,10 +1271,10 @@ impl App {
                     let ctx = ui.ctx().clone();
                     self.export_config(&ctx);
                 }
-                if ui.button("Export pieces…").clicked() {
+                if widgets::toolbar_button(ui, icons::Icon::Pieces, "Export pieces…").clicked() {
                     self.export_pieces();
                 }
-                if ui.button("Export STL…").clicked() {
+                if widgets::toolbar_button(ui, icons::Icon::Export, "Export STL…").clicked() {
                     self.export_stl();
                 }
             });
@@ -1229,39 +1321,51 @@ impl App {
     fn viewport_tools(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
         let mut child = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(rect.shrink(8.0))
+                .max_rect(rect.shrink(theme::VIEWER_TOOL_INSET))
                 .layout(egui::Layout::right_to_left(egui::Align::TOP)),
         );
-        if child.button("Reset view").clicked() {
-            self.regenerate(true);
-        }
-        let label = if self.show_gaps {
-            "Close up"
-        } else {
-            "Show gaps"
-        };
-        if child
-            .add(egui::Button::new(label).selected(self.show_gaps))
-            .on_hover_text("Stand every cut piece off its neighbours, or abut them as printed.")
-            .clicked()
-        {
-            self.show_gaps = !self.show_gaps;
-            self.dirty = true;
-        }
+        let cluster = widgets::reserve(&child);
+        let inset = f32::from(theme::GROUP_MARGIN) / 2.0;
+        let body = child
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = inset;
+                if widgets::toolbar_button(ui, icons::Icon::Reset, "Reset view").clicked() {
+                    self.regenerate(true);
+                }
+                if widgets::toggle_button(
+                    ui,
+                    icons::Icon::Gaps,
+                    "Stand every cut piece off its neighbours, or abut them as printed.",
+                    self.show_gaps,
+                )
+                .clicked()
+                {
+                    self.show_gaps = !self.show_gaps;
+                    self.dirty = true;
+                }
+            })
+            .response
+            .rect;
+        widgets::place(
+            &child,
+            cluster,
+            body.expand(inset),
+            material::Glass::chrome(child.ctx()),
+        );
     }
 
     fn paint_error_banner(&self, ui: &mut egui::Ui, rect: egui::Rect) {
         if self.errors.is_empty() {
             return;
         }
-        let red = theme::RED;
+        let red = theme::color(ui.ctx(), theme::RED);
         let mut child = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(rect.shrink(12.0))
                 .layout(egui::Layout::bottom_up(egui::Align::LEFT)),
         );
         egui::Frame::popup(ui.style())
-            .fill(theme::RED.gamma_multiply(0.12))
+            .fill(theme::color(ui.ctx(), theme::RED).gamma_multiply(0.12))
             .stroke(egui::Stroke::new(1.0, red))
             .show(&mut child, |ui| {
                 ui.set_max_width(rect.width() * 0.6);
@@ -1276,14 +1380,16 @@ impl App {
                             .color(red)
                             .strong(),
                     );
-                    ui.label(egui::RichText::new(&e.msg).color(theme::RED_PALE));
+                    ui.label(
+                        egui::RichText::new(&e.msg).color(theme::color(ui.ctx(), theme::RED_PALE)),
+                    );
                 }
                 ui.label(
                     egui::RichText::new(
                         "Shown as a plain block; the rest of the layout is unaffected.",
                     )
                     .small()
-                    .color(theme::TEXT_DIMMED),
+                    .color(theme::color(ui.ctx(), theme::TEXT_DIMMED)),
                 );
             });
     }

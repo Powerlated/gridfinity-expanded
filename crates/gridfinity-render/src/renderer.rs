@@ -1,3 +1,5 @@
+//! Progressive scene rendering, with independent targets for the full-resolution view and filtered floor reflection.
+
 use crate::arena::Arena;
 use crate::camera::Camera;
 use crate::pipelines::{PREPASS_FORMAT, Pipelines, RESOLVED_FORMAT};
@@ -71,6 +73,11 @@ impl Viewport {
     }
 }
 
+enum OcclusionView {
+    Scene { bounce: bool },
+    Reflection,
+}
+
 struct Frame {
     level: Quality,
     view_proj: Mat4,
@@ -115,6 +122,8 @@ pub struct Renderer {
     prepass: Target,
     occlusion_target: Target,
     occlusion_blur: Target,
+    reflection_prepass: Target,
+    reflection_occlusion: Target,
     reflection: Target,
     reflection_ping: Target,
     reflection_pong: Target,
@@ -158,6 +167,8 @@ impl Renderer {
             prepass: Target::new(Attachments::ColourDepth(PREPASS_FORMAT)),
             occlusion_target: Target::new(Attachments::Colour(colour_format)),
             occlusion_blur: Target::new(Attachments::Colour(colour_format)),
+            reflection_prepass: Target::new(Attachments::ColourDepth(PREPASS_FORMAT)),
+            reflection_occlusion: Target::new(Attachments::Colour(colour_format)),
             reflection: Target::new(Attachments::ColourDepth(colour_format)),
             reflection_ping: Target::new(Attachments::Colour(colour_format)),
             reflection_pong: Target::new(Attachments::Colour(colour_format)),
@@ -328,7 +339,7 @@ impl Renderer {
                 let (view_proj, eye) = (frame.view_proj, frame.eye);
                 let bounce = self.accumulated > 0;
                 frame.has_occlusion = self.draw_occlusion(
-                    device, queue, &mut encoder, &frame, offscreen, &view_proj, eye, bounce, true,
+                    device, queue, &mut encoder, &frame, offscreen, &view_proj, eye, OcclusionView::Scene { bounce },
                 );
             }
         }
@@ -381,6 +392,18 @@ impl Renderer {
         self.rendered = Some((width, height));
         self.presented_is_resolved = true;
         encoder.finish()
+    }
+
+    /// Returns the prepared display-color texture and its physical screen rectangle
+    /// for consumers that composite the same preview into other presentation surfaces.
+    pub fn presentation(&self) -> Option<(wgpu::TextureView, Viewport)> {
+        let viewport = self.presented?;
+        let source = if self.presented_is_resolved {
+            self.resolved.colour_view()
+        } else {
+            self.scene.colour_view()
+        }?;
+        Some((source.clone(), viewport))
     }
 
     pub fn blit(
@@ -529,6 +552,7 @@ impl Renderer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Renders view-specific normals, depth and occlusion; only the main view reads history and denoises.
     fn draw_occlusion(
         &mut self,
         device: &wgpu::Device,
@@ -538,17 +562,22 @@ impl Renderer {
         viewport: Viewport,
         view_proj: &Mat4,
         eye: Vec3,
-        bounce: bool,
-        denoise: bool,
+        view: OcclusionView,
     ) -> bool {
         let Some((min, max)) = frame.bounds else { return false };
         let divisor = frame.level.occlusion_divisor();
         let width = (viewport.width / divisor).max(1);
         let height = (viewport.height / divisor).max(1);
 
-        if !self.prepass.ensure(device, width, height)
-            || !self.occlusion_target.ensure(device, width, height)
-            || !self.occlusion_blur.ensure(device, width, height)
+        let (prepass, occlusion) = match view {
+            OcclusionView::Scene { .. } => (&mut self.prepass, &mut self.occlusion_target),
+            OcclusionView::Reflection => (&mut self.reflection_prepass, &mut self.reflection_occlusion),
+        };
+        let bounce = matches!(view, OcclusionView::Scene { bounce: true });
+        let denoise = matches!(view, OcclusionView::Scene { .. });
+        if !prepass.ensure(device, width, height)
+            || !occlusion.ensure(device, width, height)
+            || (denoise && !self.occlusion_blur.ensure(device, width, height))
         {
             return false;
         }
@@ -566,8 +595,8 @@ impl Renderer {
             None,
         );
         {
-            let Some(colour) = self.prepass.colour_view() else { return false };
-            let Some(depth) = self.prepass.depth_view() else { return false };
+            let Some(colour) = prepass.colour_view() else { return false };
+            let Some(depth) = prepass.depth_view() else { return false };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("depth-normal"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -618,8 +647,8 @@ impl Renderer {
         uniform.flags[2] = if bounce { 1.0 } else { 0.0 };
         let offset = self.arenas.post.push(queue, &uniform);
         {
-            let Some(normal) = self.prepass.colour_view() else { return false };
-            let Some(depth) = self.prepass.depth_view() else { return false };
+            let Some(normal) = prepass.colour_view() else { return false };
+            let Some(depth) = prepass.depth_view() else { return false };
             let previous =
                 if bounce { self.accumulation.colour_view() } else { None };
             let bind_group = post_bind_group(
@@ -632,7 +661,7 @@ impl Renderer {
                 previous,
                 Some(depth),
             );
-            let Some(target) = self.occlusion_target.colour_view() else { return false };
+            let Some(target) = occlusion.colour_view() else { return false };
             let mut pass = colour_pass(encoder, "occlusion", target, None);
             pass.set_pipeline(&self.pipelines.occlusion);
             pass.set_bind_group(0, &bind_group, &[]);
@@ -653,11 +682,11 @@ impl Renderer {
             };
             blur.params[1] = tolerance;
             let offset = self.arenas.post.push(queue, &blur);
-            let Some(depth) = self.prepass.depth_view() else { return false };
+            let Some(depth) = prepass.depth_view() else { return false };
             let (source, target) = if index == 0 {
-                (self.occlusion_target.colour_view(), self.occlusion_blur.colour_view())
+                (occlusion.colour_view(), self.occlusion_blur.colour_view())
             } else {
-                (self.occlusion_blur.colour_view(), self.occlusion_target.colour_view())
+                (self.occlusion_blur.colour_view(), occlusion.colour_view())
             };
             let (Some(source), Some(target)) = (source, target) else { return false };
             let bind_group = post_bind_group(
@@ -678,6 +707,7 @@ impl Renderer {
         true
     }
 
+    /// Renders reflected lighting and occlusion at reduced resolution, preserving gloss width in scene pixels.
     fn draw_reflection(
         &mut self,
         device: &wgpu::Device,
@@ -687,7 +717,11 @@ impl Renderer {
         viewport: Viewport,
     ) -> bool {
         let Some((min, _)) = frame.bounds else { return false };
-        let (width, height) = (viewport.width, viewport.height);
+        let divisor = frame.level.reflection_divisor();
+        assert!(divisor > 0, "reflection resolution has a positive divisor");
+        let width = ((viewport.width + divisor - 1) / divisor).max(1);
+        let height = ((viewport.height + divisor - 1) / divisor).max(1);
+        let viewport = Viewport::new(0, 0, width, height);
         let mirror = scene::mirror_about_height(min.z);
         let mirrored_view_proj = frame.view_proj * mirror;
         let mirrored_eye = mirror.transform_point3(frame.eye);
@@ -701,8 +735,7 @@ impl Renderer {
                 viewport,
                 &mirrored_view_proj,
                 mirrored_eye,
-                false,
-                false,
+                OcclusionView::Reflection,
             );
 
         if !self.reflection.ensure(device, width, height) {
@@ -715,7 +748,7 @@ impl Renderer {
         let offset = self.arenas.scene.push(queue, &uniform);
         {
             let Some(vertices) = self.vertices.as_ref() else { return false };
-            let screen = if occluded { self.occlusion_target.colour_view() } else { None };
+            let screen = if occluded { self.reflection_occlusion.colour_view() } else { None };
             let shadow = if frame.has_shadow { self.shadow.depth_view() } else { None };
             let bind_group = scene_bind_group(
                 device,
@@ -763,7 +796,7 @@ impl Renderer {
             Source::Reflection,
             width,
             height,
-            scene::REFLECTION_GLOSS_RADIUS,
+            scene::REFLECTION_GLOSS_RADIUS / divisor as f32,
         )
     }
 
@@ -1085,6 +1118,8 @@ impl Renderer {
             &mut self.prepass,
             &mut self.occlusion_target,
             &mut self.occlusion_blur,
+            &mut self.reflection_prepass,
+            &mut self.reflection_occlusion,
             &mut self.reflection,
             &mut self.reflection_ping,
             &mut self.reflection_pong,

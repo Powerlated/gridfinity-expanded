@@ -10,16 +10,21 @@
 //! and returns whether it changed the model, so the shell marks itself dirty on
 //! the same expression it drew with.
 
-use eframe::egui::{self, CornerRadius, Frame, Margin, RichText, Stroke};
+use eframe::egui::{self, CornerRadius, Frame, Margin, RichText};
 use gridfinity_model::gridfinity::{LogicalBin, Params};
 use gridfinity_model::layout::GridFootprint;
 use gridfinity_model::printers::{BedFitResult, PrinterProfile, check_bed_fit};
 
 use crate::App;
 use crate::editor::{Tab, bin_color};
+use crate::icons;
 use crate::explode::Explosion;
 use crate::theme;
 use crate::widgets;
+
+/// Width in logical pixels of the two millimetre fields the Walls tab offers,
+/// wide enough for a signed two-decimal reading with its unit.
+const WALL_FIELD_WIDTH: f32 = 78.0;
 
 /// The whole left panel drawn, returning whether the frame's input changed the
 /// bin.
@@ -68,11 +73,13 @@ fn shape(app: &mut App, ui: &mut egui::Ui) -> bool {
         if let Some(bi) = pick {
             app.editor.active_bin = bi;
         }
-        if ui.button("+ New").clicked() {
+        if widgets::push_button(ui, Some(icons::Icon::Plus), "New").clicked() {
             app.params.bins.push(LogicalBin::default());
             app.editor.active_bin = app.params.bins.len() - 1;
         }
-        if app.params.bins.len() > 1 && ui.button("− Bin").clicked() {
+        if app.params.bins.len() > 1
+            && widgets::push_button(ui, Some(icons::Icon::Minus), "Bin").clicked()
+        {
             app.params.bins.remove(app.editor.active_bin);
             app.editor.active_bin = 0;
             changed = true;
@@ -103,11 +110,12 @@ fn shape(app: &mut App, ui: &mut egui::Ui) -> bool {
                 String::new()
             }
         ))
-        .color(theme::TEXT_DIMMED),
+        .color(theme::color(ui.ctx(), theme::TEXT_DIMMED)),
     );
     if let Some((w, d)) = GridFootprint::from_cells(&cells).map(|f| f.mm(p.pitch)) {
         ui.label(
-            RichText::new(format!("{w:.0} × {d:.0} mm layout footprint")).color(theme::TEXT_DIMMED),
+            RichText::new(format!("{w:.0} × {d:.0} mm layout footprint"))
+                .color(theme::color(ui.ctx(), theme::TEXT_DIMMED)),
         );
     }
     changed
@@ -127,9 +135,9 @@ fn walls(app: &mut App, ui: &mut egui::Ui) -> bool {
 
     ui.horizontal_wrapped(|ui| {
         for (color, name) in [
-            (theme::GRAY_5, "perimeter"),
-            (theme::DARK_2, "opening"),
-            (theme::TEAL, "internal wall"),
+            (theme::color(ui.ctx(), theme::GRAY_5), "perimeter"),
+            (theme::color(ui.ctx(), theme::DARK_2), "opening"),
+            (theme::color(ui.ctx(), theme::TEAL), "internal wall"),
         ] {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 10.0), egui::Sense::hover());
             ui.painter().rect_filled(
@@ -137,26 +145,33 @@ fn walls(app: &mut App, ui: &mut egui::Ui) -> bool {
                 CornerRadius::same(2),
                 color,
             );
-            ui.label(RichText::new(name).color(theme::TEXT_DIMMED));
+            ui.label(RichText::new(name).color(theme::color(ui.ctx(), theme::TEXT_DIMMED)));
         }
     });
 
     ui.horizontal(|ui| {
         widgets::label(ui, "Width");
-        ui.add(
-            egui::DragValue::new(&mut app.editor.wall_width)
-                .range(0.4..=8.0)
-                .speed(0.1),
+        widgets::number_field(
+            ui,
+            &mut app.editor.wall_width,
+            0.4..=8.0,
+            0.1,
+            " mm",
+            WALL_FIELD_WIDTH,
         );
-        ui.checkbox(&mut app.editor.wall_full, "Full height");
         if !app.editor.wall_full {
-            ui.add(
-                egui::DragValue::new(&mut app.editor.wall_height)
-                    .range(0.5..=60.0)
-                    .speed(0.5),
+            widgets::label(ui, "Height");
+            widgets::number_field(
+                ui,
+                &mut app.editor.wall_height,
+                0.5..=60.0,
+                0.5,
+                " mm",
+                WALL_FIELD_WIDTH,
             );
         }
     });
+    widgets::switch(ui, &mut app.editor.wall_full, "Full height");
 
     if !app.params.inner_walls.is_empty() {
         widgets::label(ui, "Internal walls");
@@ -166,18 +181,22 @@ fn walls(app: &mut App, ui: &mut egui::Ui) -> bool {
                 let height = w
                     .height
                     .map_or("full".to_string(), |h| format!("{h:.1} mm"));
-                ui.label(widgets::value_text(&format!(
-                    "#{} · ({:.0},{:.0})→({:.0},{:.0})",
-                    i + 1,
-                    w.x1,
-                    w.y1,
-                    w.x2,
-                    w.y2
-                )));
+                ui.label(widgets::value_text(
+                    ui,
+                    &format!(
+                        "#{} · ({:.0},{:.0})→({:.0},{:.0})",
+                        i + 1,
+                        w.x1,
+                        w.y1,
+                        w.x2,
+                        w.y2
+                    ),
+                ));
                 ui.label(
-                    RichText::new(format!("w {:.1} · {height}", w.width)).color(theme::TEXT_DIMMED),
+                    RichText::new(format!("w {:.1} · {height}", w.width))
+                        .color(theme::color(ui.ctx(), theme::TEXT_DIMMED)),
                 );
-                if ui.small_button("✕").clicked() {
+                if widgets::icon_button(ui, icons::Icon::Close, "Delete this wall").clicked() {
                     remove = Some(i);
                 }
             });
@@ -214,10 +233,12 @@ fn cuts(app: &mut App, ui: &mut egui::Ui) -> bool {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
             ui.painter()
                 .circle_filled(rect.center(), 5.0, bin_color(bi));
-            ui.label(RichText::new(format!("Bin {}", bi + 1)).color(theme::TEXT));
+            ui.label(
+                RichText::new(format!("Bin {}", bi + 1)).color(theme::color(ui.ctx(), theme::TEXT)),
+            );
             ui.label(
                 RichText::new(format!("{parts} part{}", if parts == 1 { "" } else { "s" }))
-                    .color(theme::TEXT_DIMMED),
+                    .color(theme::color(ui.ctx(), theme::TEXT_DIMMED)),
             );
         });
     }
@@ -248,7 +269,9 @@ fn cuts(app: &mut App, ui: &mut egui::Ui) -> bool {
     }
 
     if let Some(bin) = app.params.bins.get_mut(app.editor.active_bin) {
-        if !bin.split_lines.is_empty() && ui.button("Clear cuts").clicked() {
+        if !bin.split_lines.is_empty()
+            && widgets::push_button(ui, Some(icons::Icon::Close), "Clear cuts").clicked()
+        {
             bin.split_lines.clear();
             changed = true;
         }
@@ -287,12 +310,21 @@ fn worst_piece(p: &Params, printer: PrinterProfile) -> Option<BedFitResult> {
 /// One list row, as the web app's `<Paper p={6} bg="dark.6">`: a tinted strip
 /// holding a wall or a cut and the control that removes it.
 fn row(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
-    Frame::new()
-        .fill(theme::SURFACE)
-        .stroke(Stroke::new(1.0, theme::BORDER))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(6, 4))
+    let slot = widgets::reserve(ui);
+    let out = Frame::new()
+        .inner_margin(Margin::symmetric(8, 5))
         .show(ui, |ui| {
-            ui.horizontal(|ui| body(ui));
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                body(ui);
+            });
         });
+    widgets::place_vibrant(
+        ui,
+        slot,
+        out.response.rect,
+        theme::GROUP_RADIUS,
+        theme::VIBRANT_RECESS,
+    );
 }

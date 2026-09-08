@@ -89,9 +89,7 @@ fn dimensions(app: &mut App, ui: &mut egui::Ui) -> bool {
     );
     if let Some(bin) = p.bins.get_mut(app.editor.active_bin) {
         let mut on = bin.slope.is_some();
-        changed |= ui
-            .checkbox(&mut on, "Enable (disables floor fillet)")
-            .changed();
+        changed |= widgets::switch(ui, &mut on, "Enable (disables floor fillet)").changed();
         if on {
             let slope = bin.slope.get_or_insert(BinSlope {
                 angle_deg: 20.0,
@@ -116,7 +114,8 @@ fn dimensions(app: &mut App, ui: &mut egui::Ui) -> bool {
                     (SlopeDir::PlusY, "+Y"),
                 ],
                 true,
-            );
+            )
+            .changed();
         } else if bin.slope.take().is_some() {
             changed = true;
         }
@@ -130,11 +129,9 @@ fn features(app: &mut App, ui: &mut egui::Ui) -> bool {
     let mut changed = false;
     let p = &mut app.params;
     widgets::label(ui, "Base attachment");
-    changed |= ui
-        .checkbox(&mut p.magnet_holes, "Magnet recesses")
-        .changed();
+    changed |= widgets::switch(ui, &mut p.magnet_holes, "Magnet recesses").changed();
     widgets::hint(ui, "⌀6.5 × 2.4 mm, four per cell.");
-    changed |= ui.checkbox(&mut p.screw_holes, "M3 recesses").changed();
+    changed |= widgets::switch(ui, &mut p.screw_holes, "M3 recesses").changed();
     widgets::hint(ui, "M3 × 6 mm, inside the same four base positions.");
 
     ui.add_space(6.0);
@@ -144,7 +141,8 @@ fn features(app: &mut App, ui: &mut egui::Ui) -> bool {
         &mut p.mode,
         &[(Mode::Bin, "Bin"), (Mode::Baseplate, "Baseplate")],
         true,
-    );
+    )
+    .changed();
     widgets::hint(
         ui,
         "A baseplate is the grid the bins drop into. It carries no fasteners.",
@@ -156,19 +154,19 @@ fn features(app: &mut App, ui: &mut egui::Ui) -> bool {
 /// one action that fixes it. `PrinterTab.tsx`.
 fn printer(app: &mut App, ui: &mut egui::Ui) -> bool {
     let mut changed = false;
-    egui::ComboBox::from_id_salt("printer")
-        .selected_text(app.printer.name)
-        .show_ui(ui, |ui| {
-            for prof in PRINTER_PROFILES {
-                ui.selectable_value(&mut app.printer, *prof, prof.name);
-            }
-        });
+    let profiles: Vec<_> = PRINTER_PROFILES
+        .iter()
+        .map(|profile| (*profile, profile.name))
+        .collect();
+    if let Some(profile) = widgets::popup_button(ui, "printer", app.printer.name, &profiles) {
+        app.printer = profile;
+    }
     ui.label(
         RichText::new(format!(
             "{} × {} mm bed",
             app.printer.bed_width, app.printer.bed_depth
         ))
-        .color(theme::TEXT_DIMMED),
+        .color(theme::color(ui.ctx(), theme::TEXT_DIMMED)),
     );
 
     let printer = app.printer;
@@ -205,7 +203,9 @@ fn printer(app: &mut App, ui: &mut egui::Ui) -> bool {
             )
         },
     );
-    if !fit.fits && ui.button("Auto-cut to fit").clicked() {
+    if !fit.fits
+        && widgets::push_button(ui, Some(crate::icons::Icon::Pieces), "Auto-cut to fit").clicked()
+    {
         bin.split_lines =
             gridfinity_model::printers::compute_auto_split_lines(&bin.cells, printer, pitch);
         changed = true;
@@ -241,8 +241,7 @@ fn display(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         let too_tall = app.object_boxes.iter().filter(|b| !b.fits).count();
         let mut show = app.show_object_boxes;
-        if ui
-            .checkbox(&mut show, format!("Object boxes ({too_tall} too tall)"))
+        if widgets::switch(ui, &mut show, format!("Object boxes ({too_tall} too tall)"))
             .on_hover_text(
                 "The boxes the packer reserved for the fitted objects, standing on the \
                  cavity floor. Red is an object taller than the compartment it was \
@@ -256,8 +255,7 @@ fn display(app: &mut App, ui: &mut egui::Ui) {
     }
     if !app.subbins.is_empty() {
         let mut show = app.show_subbins;
-        if ui
-            .checkbox(&mut show, format!("Sub-bins ({})", app.subbins.len()))
+        if widgets::switch(ui, &mut show, format!("Sub-bins ({})", app.subbins.len()))
             .on_hover_text(
                 "The inserts the fit built: separately printed open-top boxes standing \
                  in their compartments, each holding one object at exactly the interior \
@@ -271,8 +269,7 @@ fn display(app: &mut App, ui: &mut egui::Ui) {
     }
     if app.plate.is_some() {
         let mut show = app.show_plate;
-        if ui
-            .checkbox(&mut show, "Baseplate")
+        if widgets::switch(ui, &mut show, "Baseplate")
             .on_hover_text(
                 "The grid the fitted bin drops into, cut on its own seams rather than \
                  the bin's and exploded along them. A plate piece spanning a bin seam \
@@ -286,7 +283,10 @@ fn display(app: &mut App, ui: &mut egui::Ui) {
     }
 
     ui.add_space(6.0);
-    ui.label(RichText::new(format!("{} triangles", app.tri_count)).color(theme::TEXT_DIMMED));
+    ui.label(
+        RichText::new(format!("{} triangles", app.tri_count))
+            .color(theme::color(ui.ctx(), theme::TEXT_DIMMED)),
+    );
     if !app.status.is_empty() {
         widgets::hint(ui, &app.status);
     }

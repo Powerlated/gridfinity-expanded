@@ -1392,6 +1392,7 @@ dependencies = [
  "gridfinity-sketch",
  "gridfinity-xt",
  "mimalloc",
+ "raw-window-handle",
  "rfd",
  "serde",
  "toml",
@@ -1399,6 +1400,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "wgpu",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

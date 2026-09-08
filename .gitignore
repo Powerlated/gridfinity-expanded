@@ -28,3 +28,6 @@ session-*.md
 
 # Fits written by `cargo run -- optimize ... -o optimize-out`
 optimize-out/
+
+# Apple's SF Pro, never redistributed here: install it locally and the window wears it
+crates/gridfinity-app/SF-Pro.ttf

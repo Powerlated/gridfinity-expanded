@@ -1,3 +1,5 @@
+//! Fixed quality presets control sampling and pass resolution without adapting to frame-time fluctuations.
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Quality {
     Low,
@@ -103,6 +105,11 @@ impl Quality {
 
     pub fn occlusion_divisor(self) -> i32 {
         1
+    }
+
+    /// Renders the filtered floor reflection at half the scene's linear resolution.
+    pub fn reflection_divisor(self) -> i32 {
+        2
     }
 
     pub fn bloom_bright_divisor(self) -> i32 {

@@ -17,3 +17,12 @@ Emscripten through winit and wgpu's GLES backend. eframe and egui-wgpu are
 MIT OR Apache-2.0; winit is Apache-2.0. Their upstream license files and Cargo
 metadata are retained, and each patch is described in an
 `EMSCRIPTEN_PATCH.md` beside the source.
+
+## Inter 4.1
+
+`crates/gridfinity-app/Inter.ttf` is the unmodified variable Inter face from
+Google Fonts, bundled as the window's UI family wherever a local SF Pro face is
+not installed. It is licensed under the SIL Open Font License 1.1, retained
+verbatim beside it in `crates/gridfinity-app/Inter-OFL.txt`; distributions must
+carry that notice with the font. Apple's SF Pro is not redistributed here: it is
+read from the machine it is installed on and is untracked by `.gitignore`.

@@ -16,6 +16,10 @@ cc = "1"
 name = "gridfinity-app"
 path = "src/main.rs"
 
+[[example]]
+name = "render_probe"
+required-features = ["occt"]
+
 [dependencies]
 gridfinity-model = { path = "../gridfinity-model" }
 gridfinity-sketch = { path = "../gridfinity-sketch" }
@@ -37,6 +41,13 @@ toml = "0.9"
 eframe = { version = "0.35", default-features = false, features = ["wgpu", "default_fonts", "wayland", "x11"] }
 rfd = "0.15"
 mimalloc = "0.1"
+raw-window-handle = "0.6"
+
+# The window is undecorated, so its rounded corners and system shadow are the
+# compositor's to draw, and DwmSetWindowAttribute is the one call that asks for
+# them. Nothing else in the workspace reaches a platform API.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Dwm", "Win32_Foundation"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "=0.2.126"
