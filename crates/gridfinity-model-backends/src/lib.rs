@@ -196,6 +196,97 @@ impl FeatureKernel for OcctFeatures {
     }
 }
 
+/// A kernel that can also mesh its bodies.
+///
+/// [`FeatureKernel`] stops at the five build operations, because a Gridfinity
+/// body is stated in those alone. A preview and an STL need triangles as well,
+/// and both kernels already mesh by linear deflection through the same
+/// `Shape::tessellate` boundary -- this trait is that one extra operation, kept
+/// out of the model's vocabulary and in the crate where both kernels are in
+/// scope.
+pub trait MeshKernel: FeatureKernel {
+    /// Non-indexed `[position, normal]` `f32` vertices, six per triangle
+    /// corner: the stride-6 kernel buffer `gridfinity-render` reads.
+    fn render_buffer(shape: &Self::Shape, deflection: f64) -> Result<Vec<f32>, String>;
+
+    /// This body as a binary STL, with the triangle count that went into it.
+    fn stl_binary(shape: &Self::Shape, deflection: f64) -> Result<(Vec<u8>, usize), String>;
+}
+
+impl MeshKernel for AnalyticFeatures {
+    fn render_buffer(shape: &Self::Shape, deflection: f64) -> Result<Vec<f32>, String> {
+        Ok(shape.tessellate(deflection)?.flat_vertices())
+    }
+
+    fn stl_binary(shape: &Self::Shape, deflection: f64) -> Result<(Vec<u8>, usize), String> {
+        let mesh = shape.tessellate(deflection)?;
+        Ok((mesh.to_stl_binary(), mesh.tri_count()))
+    }
+}
+
+impl MeshKernel for OcctFeatures {
+    fn render_buffer(shape: &Self::Shape, deflection: f64) -> Result<Vec<f32>, String> {
+        shape
+            .tessellate(deflection)
+            .map(|mesh| mesh.render_buffer())
+            .map_err(|error| error.to_string())
+    }
+
+    fn stl_binary(shape: &Self::Shape, deflection: f64) -> Result<(Vec<u8>, usize), String> {
+        let mesh = shape.tessellate(deflection).map_err(|e| e.to_string())?;
+        Ok((mesh.to_stl_binary(), mesh.tri_count()))
+    }
+}
+
+/// States one test once and runs it against **both** kernels.
+///
+/// A test that builds a Gridfinity body is a test about the model's feature
+/// program, not about one backend, so it has to hold on both -- that is the
+/// whole claim `gridfinity-model`'s kernel-neutrality makes, and a test that
+/// only ever ran on Open CASCADE never checked it. Write:
+///
+/// ```ignore
+/// both_kernels! {
+///     fn a_default_bin_is_one_material_shell<K>() {
+///         let bin = gridfinity::try_build_features::<K>(&Params::default()).unwrap();
+///         assert_eq!(K::shell_volumes(&bin).unwrap().len(), 1);
+///     }
+/// }
+/// ```
+///
+/// and get `a_default_bin_is_one_material_shell::analytic` and
+/// `::occt`. The OCCT half is compiled only where OCCT is actually linked --
+/// unlinked, its stub `Shape` refuses every operation and the test would be
+/// reporting that refusal rather than anything about the model. That build
+/// configuration is the *only* permitted asymmetry: a kernel that is linked and
+/// disagrees must fail out loud, never be gated away.
+#[macro_export]
+macro_rules! both_kernels {
+    ($(
+        $(#[$meta:meta])*
+        fn $name:ident<$k:ident>() $body:block
+    )*) => {$(
+        $(#[$meta])*
+        mod $name {
+            #[allow(unused_imports)]
+            use super::*;
+
+            fn case<$k: $crate::MeshKernel>() $body
+
+            #[test]
+            fn analytic() {
+                case::<$crate::AnalyticFeatures>()
+            }
+
+            #[cfg(feature = "occt")]
+            #[test]
+            fn occt() {
+                case::<$crate::OcctFeatures>()
+            }
+        }
+    )*};
+}
+
 fn occt_profile(profile: &Profile) -> gridfinity_occt::Profile {
     gridfinity_occt::Profile {
         loops: profile

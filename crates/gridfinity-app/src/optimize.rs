@@ -28,20 +28,13 @@ use crate::grouping::{GroupPlan, Grouping, choose_groups, outer_pack, plan_group
 use crate::input::{self, Object, Spec};
 use crate::report;
 use clap::{Parser, ValueEnum};
+use gridfinity_model::gridfinity::BinPiece;
 use gridfinity_model::gridfinity::{self, LogicalBin, Mode, Params, Pocket};
 use gridfinity_model::layout::{GridCell, Piece, SplitLine, partition_cells};
 use gridfinity_model::printers::{compute_auto_split_lines, compute_staggered_split_lines};
+use gridfinity_model::subbin::build_subbin_features as build_subbin;
 use gridfinity_model::subbin::{SubbinSpec, buildable_interior_corner};
-#[cfg(not(feature = "occt"))]
-use gridfinity_model_backends::AnalyticBinPiece as BinPiece;
-#[cfg(feature = "occt")]
-use gridfinity_model_backends::OcctBinPiece as BinPiece;
-#[cfg(not(feature = "occt"))]
-use gridfinity_model_backends::build_subbin_analytic as build_subbin;
-#[cfg(feature = "occt")]
-use gridfinity_model_backends::build_subbin_occt as build_subbin;
-#[cfg(feature = "occt")]
-use gridfinity_occt::Shape as Solid;
+use gridfinity_model_backends::{MeshKernel, OcctFeatures, both_kernels};
 use gridfinity_project::drawer::{
     DrawerGrid, MAX_GRID, cavity_region, drawer_cells, drawer_grid, packing_area, packing_inset,
 };
@@ -219,7 +212,7 @@ impl Args {
 /// every *instance* in drawer millimetres in both modes -- in `bins` the
 /// instance's claim inside its own bin, composed with where that bin landed --
 /// so everything reading it reads one thing.
-pub struct Run {
+pub struct Run<K: MeshKernel> {
     pub spec: Spec,
     pub built: Built,
     /// Why an `Auto` run built one drawer-wide bin: the refusal the
@@ -251,16 +244,16 @@ pub struct Run {
     pub grouping: Option<Grouping>,
     /// One insert per placed instance of an object that asked for one, in
     /// placement order. Empty for a file that asks for none.
-    pub subbins: Vec<BuiltSubbin>,
+    pub subbins: Vec<BuiltSubbin<K>>,
     pub params: Params,
     pub plate_params: Option<Params>,
     pub split_lines: Vec<SplitLine>,
     pub parts: Vec<Piece>,
-    pub pieces: Vec<BinPiece>,
+    pub pieces: Vec<BinPiece<K::Shape>>,
     pub plate_split_lines: Vec<SplitLine>,
     pub plate_parts: Vec<Piece>,
     pub plate_stagger_cost: usize,
-    pub baseplate: Vec<BinPiece>,
+    pub baseplate: Vec<BinPiece<K::Shape>>,
     pub blends: BlendReport,
     pub soundness: Vec<PieceSoundness>,
     pub pack_time: Duration,
@@ -275,19 +268,19 @@ pub struct Run {
 /// because an insert is neither a piece of a bin nor a piece of a baseplate --
 /// it has no cells and no partition -- and everything downstream of the build
 /// wants only the two things every body has.
-pub struct Body<'a> {
+pub struct Body<'a, K: MeshKernel> {
     pub name: &'a str,
-    pub solid: &'a Solid,
+    pub solid: &'a K::Shape,
 }
 
-impl Run {
+impl<K: MeshKernel> Run<K> {
     /// Everything this run built, in the order it is written: the bin's pieces,
     /// then the baseplate's, then the inserts, each of the last two empty when
     /// the file asked for none. The export and the report both read this rather
     /// than any one list alone, so a file that is written is a file the
     /// soundness section accounts for.
-    pub fn all_pieces(&self) -> Vec<Body<'_>> {
-        fn bodies(pieces: &[BinPiece]) -> Vec<Body<'_>> {
+    pub fn all_pieces(&self) -> Vec<Body<'_, K>> {
+        fn bodies<K: MeshKernel>(pieces: &[BinPiece<K::Shape>]) -> Vec<Body<'_, K>> {
             pieces
                 .iter()
                 .map(|p| Body {
@@ -435,7 +428,7 @@ pub struct PlacedSubbin {
 /// slotting each name by the pair reproduces the exporter's order exactly; the
 /// assertion states that every slot was filled, which is the same as saying the
 /// two sides partitioned the bin the same way.
-fn piece_files(run: &Run) -> (Vec<Vec<String>>, Vec<String>) {
+fn piece_files<K: MeshKernel>(run: &Run<K>) -> (Vec<Vec<String>>, Vec<String>) {
     let mut bins: Vec<Vec<String>> = run
         .params
         .bins
@@ -504,7 +497,7 @@ const BOX_IN_COMPARTMENT_MM: f64 = 1e-6;
 /// themselves. An object made of several boxes contributes one box per part
 /// rather than one bounding box over all of them, so an L-shaped object reads as
 /// the L it is and not as the rectangle around it.
-fn object_boxes(run: &Run) -> Vec<ObjectBox> {
+fn object_boxes<K: MeshKernel>(run: &Run<K>) -> Vec<ObjectBox> {
     let depth = run.spec.cavity_depth();
     let floor = gridfinity::BASE_TOTAL_HEIGHT + gridfinity::FLOOR_THICKNESS;
     let margin = run.claim_margin;
@@ -588,13 +581,13 @@ fn object_boxes(run: &Run) -> Vec<ObjectBox> {
 /// `Params` does -- `--view` rebuilds from the declaration the export wrote
 /// from, rather than being handed geometry -- and the report reads its
 /// measurements off it rather than re-deriving them from the placement.
-pub struct BuiltSubbin {
+pub struct BuiltSubbin<K: MeshKernel> {
     pub name: String,
     pub object: String,
     pub instance: usize,
     pub bin: usize,
     pub spec: SubbinSpec,
-    pub solid: Solid,
+    pub solid: K::Shape,
 }
 
 /// Every placed instance of an object that asked for a subbin, as the insert it
@@ -612,16 +605,16 @@ pub struct BuiltSubbin {
 ///
 /// One path for every `--mode`, because a `Placement` is in drawer millimetres
 /// in all four of them.
-fn build_subbins(
+fn build_subbins<K: MeshKernel>(
     spec: &Spec,
     result: &PackResult,
     bins: &[FittedBin],
     floor_fillet: f64,
-) -> Result<Vec<BuiltSubbin>, String> {
+) -> Result<Vec<BuiltSubbin<K>>, String> {
     let wall = spec.subbin_wall_thickness;
     let floor_z = gridfinity::BASE_TOTAL_HEIGHT + gridfinity::FLOOR_THICKNESS;
     let inset = spec.divider_thickness / 2.0 + spec.subbin_clearance;
-    let mut out: Vec<BuiltSubbin> = Vec::new();
+    let mut out: Vec<BuiltSubbin<K>> = Vec::new();
     for (instance, placement) in result.placements.iter().enumerate() {
         let object = spec
             .objects
@@ -687,7 +680,7 @@ fn build_subbins(
             corner_r,
             chamfer,
         };
-        let solid = build_subbin(&built)
+        let solid = build_subbin::<K>(&built)
             .map_err(|e| format!("the insert for {}: {e}", object.pack.name))?;
         out.push(BuiltSubbin {
             name: String::new(),
@@ -711,8 +704,7 @@ fn build_subbins(
 
 /// Every body this run exports, rebuilt directly in OCCT from the declarations
 /// the fitter produced: bin pieces, baseplate pieces, then inserts.
-#[cfg(feature = "occt")]
-fn occt_bodies(run: &Run) -> Vec<export::OcctBody<'_>> {
+fn occt_bodies(run: &Run<OcctFeatures>) -> Vec<export::OcctBody<'_>> {
     run.all_pieces()
         .into_iter()
         .map(|body| export::OcctBody {
@@ -750,48 +742,26 @@ pub struct PieceSoundness {
 }
 
 /// What each built piece is made of, in the order the model built them.
-fn soundness_of(pieces: &[Body<'_>]) -> Vec<PieceSoundness> {
+fn soundness_of<K: MeshKernel>(pieces: &[Body<'_, K>]) -> Vec<PieceSoundness> {
     pieces
         .iter()
         .map(|piece| {
-            let solid: &Solid = piece.solid;
-            #[cfg(not(feature = "occt"))]
-            assert!(
-                solid.orphan_vertices().is_empty() && solid.orphan_edges().is_empty(),
-                "{} reached the report with geometry nothing names, which the carve gate refuses",
-                piece.name
-            );
-            #[cfg(not(feature = "occt"))]
-            let (shells, faces, edges, verts, warnings) = (
-                solid.shells().len(),
-                solid.faces.len(),
-                solid.edges.len(),
-                solid.verts.len(),
-                gridfinity_brep::audit(solid).warnings().count(),
-            );
-            #[cfg(feature = "occt")]
+            let solid: &K::Shape = piece.solid;
             let (shells, faces, edges, verts, warnings) = {
                 assert!(
-                    solid.is_valid().expect("OCCT validity query succeeds"),
+                    K::is_valid(solid).expect("validity query succeeds"),
                     "{} reached the report invalid",
                     piece.name
                 );
-                let shells = solid
-                    .shell_volumes()
-                    .expect("OCCT shell-volume query succeeds");
+                let shells = K::shell_volumes(solid).expect("shell-volume query succeeds");
                 assert!(
                     shells.iter().all(|volume| *volume > 0.0),
                     "{} reached the report with a non-material shell",
                     piece.name
                 );
-                let mesh = solid.tessellate(0.08).expect("valid OCCT body tessellates");
-                (
-                    shells.len(),
-                    mesh.tri_count(),
-                    mesh.indices.len(),
-                    mesh.positions.len(),
-                    0,
-                )
+                let buffer = K::render_buffer(solid, 0.08).expect("a valid body tessellates");
+                let corners = buffer.len() / gridfinity_render::KERNEL_STRIDE;
+                (shells.len(), corners / 3, corners, corners, 0)
             };
             PieceSoundness {
                 name: piece.name.to_string(),
@@ -1474,7 +1444,7 @@ fn plan_and_check(
 /// of the report is told which of the two was built and why. A drawer neither
 /// plan can hold fails with the *walls* refusal, which is the message naming
 /// the shortfall against the whole drawer rather than against one bin.
-fn fit(spec: Spec, mode: FitMode) -> Result<Run, String> {
+fn fit<K: MeshKernel>(spec: Spec, mode: FitMode) -> Result<Run<K>, String> {
     let grid = drawer_grid(spec.drawer_width, spec.drawer_depth, MAX_GRID, spec.pitch);
     if grid.cols == 0 || grid.rows == 0 {
         return Err(format!(
@@ -1541,24 +1511,10 @@ fn fit(spec: Spec, mode: FitMode) -> Result<Run, String> {
         .then(|| baseplate_params(&spec, grid, &cells, &plate_split_lines));
 
     let started = Instant::now();
-    #[cfg(not(feature = "occt"))]
-    let (pieces, legacy_blends) = gridfinity::try_build_pieces_reporting(&params)?;
-    #[cfg(not(feature = "occt"))]
-    let blends = BlendReport {
-        requested: legacy_blends.requested,
-        unresolved: legacy_blends.unresolved,
-        dropped: (0..legacy_blends.dropped.len()).collect(),
-        refusal: legacy_blends.refusal,
-    };
-    #[cfg(feature = "occt")]
-    let pieces = gridfinity_model_backends::try_build_pieces_occt(&params)?;
-    #[cfg(feature = "occt")]
+    let pieces = gridfinity::try_build_pieces_features::<K>(&params)?;
     let blends = BlendReport::default();
     let baseplate = match &plate_params {
-        #[cfg(not(feature = "occt"))]
-        Some(plate) => gridfinity::try_build_pieces(plate)?,
-        #[cfg(feature = "occt")]
-        Some(plate) => gridfinity_model_backends::try_build_pieces_occt(plate)?,
+        Some(plate) => gridfinity::try_build_pieces_features::<K>(plate)?,
         None => Vec::new(),
     };
     let subbins = build_subbins(&spec, &result, &bins, floor_fillet)?;
@@ -1630,19 +1586,9 @@ pub fn run(args: &Args) -> Result<Option<View>, String> {
     let text = std::fs::read_to_string(&args.input)
         .map_err(|e| format!("could not read {}: {e}", args.input.display()))?;
     let spec = input::parse(&text).map_err(|e| format!("{}: {e}", args.input.display()))?;
-    let mut run = crate::catch(|| fit(spec, args.mode))?;
+    let mut run = crate::catch(|| fit::<OcctFeatures>(spec, args.mode))?;
 
     let started = Instant::now();
-    #[cfg(not(feature = "occt"))]
-    let written = {
-        let all = run.all_pieces();
-        match &destination {
-            Some((Format::Stl, path)) => export::write_stl_dir(path, &all)?,
-            Some((Format::ParasolidXt, path)) => vec![export::write_xt(path, &all)?],
-            None => Vec::new(),
-        }
-    };
-    #[cfg(feature = "occt")]
     let written = match &destination {
         Some((format, path)) => {
             let bodies = occt_bodies(&run);
@@ -1678,28 +1624,22 @@ pub fn run(args: &Args) -> Result<Option<View>, String> {
     }))
 }
 
+/// `optimize` builds through Open CASCADE and nothing else, so every test here
+/// that reaches the kernel carries `#[cfg(feature = "occt")]`. Without a linked
+/// OCCT the stub `Shape` refuses every operation, and a test asserting on a
+/// body it could not build would only be reporting that refusal. The packing,
+/// layout and reporting tests need no kernel and run in either build.
 #[cfg(test)]
 mod tests {
     use super::*;
     use gridfinity_model::layout::{Axis, GridFootprint, compartments};
-    #[cfg(not(feature = "occt"))]
-    use gridfinity_sketch::math::Vec2;
-    #[cfg(not(feature = "occt"))]
-    use gridfinity_sketch::sketch::point_in_polygon;
 
-    fn assert_positive_shells(solid: &Solid, name: &str) {
-        #[cfg(feature = "occt")]
+    fn assert_positive_shells<K: MeshKernel>(solid: &K::Shape, name: &str) {
         assert!(
-            solid
-                .shell_volumes()
-                .expect("OCCT shell query")
+            K::shell_volumes(solid)
+                .expect("shell query")
                 .iter()
                 .all(|volume| *volume > 0.0),
-            "{name} bounds no sealed void"
-        );
-        #[cfg(not(feature = "occt"))]
-        assert!(
-            solid.shells().iter().all(|shell| shell.encloses_material),
             "{name} bounds no sealed void"
         );
     }
@@ -1875,19 +1815,6 @@ size = [30, 30]
     /// The same four blocks in a drawer half again as wide: they claim two thirds
     /// of it, so the column of leftover they cannot reach is far wider than the
     /// widest strip settling absorbs and survives the pass as material.
-    #[cfg(not(feature = "occt"))]
-    const ROOMY: &str = "[drawer]
-width = 126
-depth = 84
-
-[settings]
-effort = \"quick\"
-
-[[objects]]
-name = \"block\"
-quantity = 4
-size = [30, 30]
-";
 
     /// The same drawer on a half-pitch grid: 21 mm cells, so the 84 mm drawer is
     /// four cells square rather than two, and the objects are sized for what one
@@ -1906,77 +1833,80 @@ quantity = 4
 size = [15, 15]
 ";
 
-    #[test]
-    fn measures_the_drawer_in_the_grid_size_the_file_states() {
-        let spec = input::parse(HALF_PITCH).expect("a stated grid size is a valid run");
-        assert_eq!(spec.pitch, 21.0);
-        let run = fit(spec, FitMode::Walls).expect("a drawer on a 21 mm grid builds");
+    both_kernels! {
+        fn measures_the_drawer_in_the_grid_size_the_file_states<K>() {
+            let spec = input::parse(HALF_PITCH).expect("a stated grid size is a valid run");
+            assert_eq!(spec.pitch, 21.0);
+            let run = fit::<K>(spec, FitMode::Walls).expect("a drawer on a 21 mm grid builds");
 
-        assert_eq!(
-            (run.grid.cols, run.grid.rows),
-            (4, 4),
-            "an 84 mm drawer is four 21 mm cells across, not two 42 mm ones"
-        );
-        assert_eq!(
-            run.params.pitch, 21.0,
-            "the bin is built on the grid it was fitted on"
-        );
-        assert!(
-            (run.area.width - (4.0 * 21.0 - 2.0 * run.area.x)).abs() < 1e-9,
-            "the packing area follows the pitch, not {:?}",
-            run.area
-        );
-        assert_eq!(run.result.placements.len(), 4, "four 15 mm blocks fit it");
-    }
-
-    /// A bin on a grid that is not the standard's is held to everything a
-    /// standard one is: `carve_to_cells` asserts soundness as it produces each
-    /// piece, so reaching the end of `fit` is most of the statement, and the
-    /// baseplate under it has to come off the same grid.
-    #[test]
-    fn a_bin_on_a_stated_grid_is_as_sound_as_one_on_the_standard() {
-        let spec = input::parse(HALF_PITCH).expect("a stated grid size is a valid run");
-        let run = fit(spec, FitMode::Walls).expect("a drawer on a 21 mm grid builds");
-
-        for (piece, sound) in run.all_pieces().iter().zip(&run.soundness) {
-            assert_eq!(sound.shells, 1, "{} is one shell", piece.name);
-            assert_positive_shells(piece.solid, piece.name);
+            assert_eq!(
+                (run.grid.cols, run.grid.rows),
+                (4, 4),
+                "an 84 mm drawer is four 21 mm cells across, not two 42 mm ones"
+            );
+            assert_eq!(
+                run.params.pitch, 21.0,
+                "the bin is built on the grid it was fitted on"
+            );
+            assert!(
+                (run.area.width - (4.0 * 21.0 - 2.0 * run.area.x)).abs() < 1e-9,
+                "the packing area follows the pitch, not {:?}",
+                run.area
+            );
+            assert_eq!(run.result.placements.len(), 4, "four 15 mm blocks fit it");
         }
-        assert_eq!(
-            run.blends.made(),
-            run.blends.requested,
-            "a finer grid does not cost the compartments their floor fillets"
-        );
-        let (min, max) =
-            run.pieces
-                .iter()
-                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), piece| {
-                    let (x0, x1, _, _) = extent(piece);
-                    (lo.min(x0), hi.max(x1))
-                });
-        assert!(
-            (min - 0.25).abs() < 0.2 && (max - (4.0 * 21.0 - 0.25)).abs() < 0.2,
-            "a four-cell bin of 21 mm cells spans 0.25..83.75 mm, not {min}..{max}"
-        );
     }
 
-    #[test]
-    fn fits_a_drawer_end_to_end() {
-        let spec = input::parse(SMALL).expect("the fixture is a valid run");
-        let run = fit(spec, FitMode::Walls).expect("a two-cell drawer of four blocks builds");
+    both_kernels! {
+        /// A bin on a grid that is not the standard's is held to everything a
+        /// standard one is: `carve_to_cells` asserts soundness as it produces each
+        /// piece, so reaching the end of `fit` is most of the statement, and the
+        /// baseplate under it has to come off the same grid.
+        fn a_bin_on_a_stated_grid_is_as_sound_as_one_on_the_standard<K>() {
+            let spec = input::parse(HALF_PITCH).expect("a stated grid size is a valid run");
+            let run = fit::<K>(spec, FitMode::Walls).expect("a drawer on a 21 mm grid builds");
 
-        assert_eq!((run.grid.cols, run.grid.rows), (2, 2));
-        assert_eq!(run.cells.len(), 4);
-        assert_eq!(
-            run.result.placements.len(),
-            4,
-            "four 30 mm blocks fit an 84 mm drawer"
-        );
-        assert!(
-            !run.result.walls.is_empty(),
-            "four compartments in one bin need dividers between them"
-        );
-        assert_eq!(run.wall_report.generated, run.result.walls.len());
+            for (piece, sound) in run.all_pieces().iter().zip(&run.soundness) {
+                assert_eq!(sound.shells, 1, "{} is one shell", piece.name);
+                assert_positive_shells::<K>(piece.solid, piece.name);
+            }
+            assert_eq!(
+                run.blends.made(),
+                run.blends.requested,
+                "a finer grid does not cost the compartments their floor fillets"
+            );
+            let (min, max) =
+                run.pieces
+                    .iter()
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), piece| {
+                        let (x0, x1, _, _) = extent::<K>(piece);
+                        (lo.min(x0), hi.max(x1))
+                    });
+            assert!(
+                (min - 0.25).abs() < 0.2 && (max - (4.0 * 21.0 - 0.25)).abs() < 0.2,
+                "a four-cell bin of 21 mm cells spans 0.25..83.75 mm, not {min}..{max}"
+            );
+        }
+    }
+
+    both_kernels! {
+        fn fits_a_drawer_end_to_end<K>() {
+            let spec = input::parse(SMALL).expect("the fixture is a valid run");
+            let run = fit::<K>(spec, FitMode::Walls).expect("a two-cell drawer of four blocks builds");
+
+            assert_eq!((run.grid.cols, run.grid.rows), (2, 2));
+            assert_eq!(run.cells.len(), 4);
+            assert_eq!(
+                run.result.placements.len(),
+                4,
+                "four 30 mm blocks fit an 84 mm drawer"
+            );
+            assert!(
+                !run.result.walls.is_empty(),
+                "four compartments in one bin need dividers between them"
+            );
+            assert_eq!(run.wall_report.generated, run.result.walls.len());
+        }
     }
 
     /// The same drawer, with the heights stated: one block that clears the
@@ -2000,48 +1930,49 @@ quantity = 2
 size = [30, 30, 200]
 ";
 
-    #[test]
-    fn every_placed_object_stands_on_the_cavity_floor_inside_the_packing_area() {
-        let spec = input::parse(TALL).expect("the fixture is a valid run");
-        let run = fit(spec, FitMode::Walls).expect("a two-cell drawer of four blocks builds");
-        let boxes = object_boxes(&run);
+    both_kernels! {
+        fn every_placed_object_stands_on_the_cavity_floor_inside_the_packing_area<K>() {
+            let spec = input::parse(TALL).expect("the fixture is a valid run");
+            let run = fit::<K>(spec, FitMode::Walls).expect("a two-cell drawer of four blocks builds");
+            let boxes = object_boxes(&run);
 
-        assert_eq!(
-            boxes.len(),
-            run.result.placements.len(),
-            "each of these objects is a single box, so it contributes exactly one"
-        );
-        let floor = gridfinity::BASE_TOTAL_HEIGHT + gridfinity::FLOOR_THICKNESS;
-        for b in &boxes {
-            assert!(
-                (b.min.z - floor).abs() < 1e-9,
-                "a packed object stands on the cavity floor at {floor}, not at {}",
-                b.min.z
+            assert_eq!(
+                boxes.len(),
+                run.result.placements.len(),
+                "each of these objects is a single box, so it contributes exactly one"
             );
-            assert!(
-                b.min.x >= run.area.x
-                    && b.min.y >= run.area.y
-                    && b.max.x <= run.area.right()
-                    && b.max.y <= run.area.bottom(),
-                "the packer placed {b_min:?}..{b_max:?} outside the {area:?} it packs into",
-                b_min = b.min,
-                b_max = b.max,
-                area = run.area
+            let floor = gridfinity::BASE_TOTAL_HEIGHT + gridfinity::FLOOR_THICKNESS;
+            for b in &boxes {
+                assert!(
+                    (b.min.z - floor).abs() < 1e-9,
+                    "a packed object stands on the cavity floor at {floor}, not at {}",
+                    b.min.z
+                );
+                assert!(
+                    b.min.x >= run.area.x
+                        && b.min.y >= run.area.y
+                        && b.max.x <= run.area.right()
+                        && b.max.y <= run.area.bottom(),
+                    "the packer placed {b_min:?}..{b_max:?} outside the {area:?} it packs into",
+                    b_min = b.min,
+                    b_max = b.max,
+                    area = run.area
+                );
+            }
+            let too_tall: Vec<&ObjectBox> = boxes.iter().filter(|b| !b.fits).collect();
+            assert_eq!(
+                too_tall.len(),
+                2,
+                "the two 200 mm objects do not clear a {} mm cavity",
+                run.spec.cavity_depth()
             );
-        }
-        let too_tall: Vec<&ObjectBox> = boxes.iter().filter(|b| !b.fits).collect();
-        assert_eq!(
-            too_tall.len(),
-            2,
-            "the two 200 mm objects do not clear a {} mm cavity",
-            run.spec.cavity_depth()
-        );
-        for b in too_tall {
-            assert!(
-                b.max.z - b.min.z > run.spec.cavity_depth(),
-                "an object that does not fit still stands its full height, or the drawing \
-                 hides the warning"
-            );
+            for b in too_tall {
+                assert!(
+                    b.max.z - b.min.z > run.spec.cavity_depth(),
+                    "an object that does not fit still stands its full height, or the drawing \
+                     hides the warning"
+                );
+            }
         }
     }
 
@@ -2053,33 +1984,6 @@ size = [30, 30, 200]
     /// there -- the same identification `floor_fillet_coverage` makes. The loop
     /// is read off the *finished* solid, so it is the floor the floor fillet has
     /// already trimmed back, which is the whole point of asking.
-    #[cfg(not(feature = "occt"))]
-    fn compartment_floors(solid: &Solid) -> Vec<Vec<Vec2>> {
-        let floor_z = gridfinity::BASE_TOTAL_HEIGHT + gridfinity::FLOOR_THICKNESS;
-        let mut out = Vec::new();
-        for fid in 0..solid.faces.len() {
-            let Surface::Plane { origin, normal, .. } = solid.faces[fid].surface else {
-                continue;
-            };
-            if normal.vec().z.abs() < 0.999 || (origin.z - floor_z).abs() > 1e-6 {
-                continue;
-            }
-            let mut pts: Vec<Vec2> = Vec::new();
-            for &(e, fwd) in solid.outer_edges(fid) {
-                let edge = solid.edges[e];
-                for p in edge.sample(fwd, edge.seg_count(24)) {
-                    pts.push(Vec2::new(p.x, p.y));
-                }
-            }
-            assert!(
-                pts.len() >= 3,
-                "a floor face traces {} points, which bounds no area",
-                pts.len()
-            );
-            out.push(pts);
-        }
-        out
-    }
 
     /// The check the drawn boxes are a picture of: every packed object's
     /// footprint lies inside a compartment floor the model actually built.
@@ -2089,75 +1993,40 @@ size = [30, 30, 200]
     /// the same margin the packer used, so a reservation that is too small fails
     /// here even though the packing is self-consistent. Without the reservation
     /// every corner of every object lands inside the blend.
-    #[cfg(not(feature = "occt"))]
-    #[test]
-    fn every_packed_object_fits_the_compartment_floor_the_model_built() {
-        let spec = input::parse(SMALL).expect("the fixture is a valid run");
-        let run = fit(spec, FitMode::Walls).expect("a two-cell drawer of four blocks builds");
-        assert_eq!(run.pieces.len(), 1, "a two-cell drawer needs no splitting");
-        assert!(
-            run.floor_fillet > run.spec.clearance,
-            "the fixture must reserve more than its clearance, or it cannot tell the \
-             reservation from the clearance: fillet {} against clearance {}",
-            run.floor_fillet,
-            run.spec.clearance
-        );
 
-        let floors = compartment_floors(&run.pieces[0].solid);
-        assert_eq!(
-            floors.len(),
-            run.result.placements.len(),
-            "a compartment floor is a packed object's pocket and nothing else; leftover area is material"
-        );
-        for b in object_boxes(&run) {
-            for corner in [
-                Vec2::new(b.min.x, b.min.y),
-                Vec2::new(b.max.x, b.min.y),
-                Vec2::new(b.max.x, b.max.y),
-                Vec2::new(b.min.x, b.max.y),
-            ] {
-                assert!(
-                    floors.iter().any(|f| point_in_polygon(f, corner)),
-                    "the object corner {corner} stands on no compartment floor -- it is inside \
-                     the floor fillet, so the object does not sit in the compartment \
-                     packed for it"
-                );
-            }
-        }
-    }
+    both_kernels! {
+        /// The bin's pegs need a grid to sit in, so a run builds one by default, on
+        /// the bin's own cells. A two-cell drawer is cut nowhere, so both bodies are
+        /// one piece and the stack is trivially interlocked.
+        fn builds_the_baseplate_the_bin_drops_into<K>() {
+            let spec = input::parse(SMALL).expect("the fixture is a valid run");
+            let run = fit::<K>(spec, FitMode::Walls).expect("a two-cell drawer of four blocks builds");
 
-    /// The bin's pegs need a grid to sit in, so a run builds one by default, on
-    /// the bin's own cells. A two-cell drawer is cut nowhere, so both bodies are
-    /// one piece and the stack is trivially interlocked.
-    #[test]
-    fn builds_the_baseplate_the_bin_drops_into() {
-        let spec = input::parse(SMALL).expect("the fixture is a valid run");
-        let run = fit(spec, FitMode::Walls).expect("a two-cell drawer of four blocks builds");
-
-        assert_eq!(run.baseplate.len(), run.plate_parts.len());
-        assert!(run.split_lines.is_empty() && run.plate_split_lines.is_empty());
-        assert!(run.interlocked(), "an uncut stack is one piece already");
-        assert_eq!(run.plate_stagger_cost, 0);
-        assert_eq!(
-            run.all_pieces().len(),
-            run.pieces.len() + run.baseplate.len()
-        );
-        assert_eq!(
-            run.soundness.len(),
-            run.all_pieces().len(),
-            "every piece written is a piece the soundness section accounts for"
-        );
-        for piece in &run.baseplate {
-            assert!(piece.name.contains("baseplate"), "{}", piece.name);
+            assert_eq!(run.baseplate.len(), run.plate_parts.len());
+            assert!(run.split_lines.is_empty() && run.plate_split_lines.is_empty());
+            assert!(run.interlocked(), "an uncut stack is one piece already");
+            assert_eq!(run.plate_stagger_cost, 0);
             assert_eq!(
-                soundness_of(&[Body {
-                    name: &piece.name,
-                    solid: &piece.solid
-                }])[0]
-                    .shells,
-                1
+                run.all_pieces().len(),
+                run.pieces.len() + run.baseplate.len()
             );
-            assert_positive_shells(&piece.solid, &piece.name);
+            assert_eq!(
+                run.soundness.len(),
+                run.all_pieces().len(),
+                "every piece written is a piece the soundness section accounts for"
+            );
+            for piece in &run.baseplate {
+                assert!(piece.name.contains("baseplate"), "{}", piece.name);
+                assert_eq!(
+                    soundness_of::<K>(&[Body {
+                        name: &piece.name,
+                        solid: &piece.solid
+                    }])[0]
+                        .shells,
+                    1
+                );
+                assert_positive_shells::<K>(&piece.solid, &piece.name);
+            }
         }
     }
 
@@ -2190,70 +2059,72 @@ size = [30, 30]
         })
     }
 
-    /// The whole point of staggering: the two bodies part on different lines, so
-    /// every seam of each is spanned by a piece of the other and no piece of the
-    /// stack can be lifted out on its own.
-    #[test]
-    fn the_baseplate_is_cut_beside_the_bins_seams_so_the_stack_holds_itself_together() {
-        let spec = input::parse(LONG).expect("the fixture is a valid run");
-        let run = fit(spec, FitMode::Walls).expect("a seven-cell drawer builds");
+    both_kernels! {
+        /// The whole point of staggering: the two bodies part on different lines, so
+        /// every seam of each is spanned by a piece of the other and no piece of the
+        /// stack can be lifted out on its own.
+        fn the_baseplate_is_cut_beside_the_bins_seams_so_the_stack_holds_itself_together<K>() {
+            let spec = input::parse(LONG).expect("the fixture is a valid run");
+            let run = fit::<K>(spec, FitMode::Walls).expect("a seven-cell drawer builds");
 
-        assert!(
-            !run.split_lines.is_empty(),
-            "294 mm of cells does not print whole"
-        );
-        assert!(
-            !run.plate_split_lines.is_empty(),
-            "nor does the plate that spans them"
-        );
-        assert!(run.interlocked(), "the two bodies share a cut line");
-        assert_eq!(
-            run.plate_stagger_cost, 0,
-            "staggering this plate costs it no piece"
-        );
-        for line in &run.split_lines {
             assert!(
-                spans(&run.plate_parts, *line),
-                "no baseplate piece spans the bin's seam at {line:?}, so the bin's pieces are \
-                 held together by nothing"
+                !run.split_lines.is_empty(),
+                "294 mm of cells does not print whole"
             );
-        }
-        let plate = run
-            .plate_params
-            .as_ref()
-            .expect("a fitted drawer ships its grid");
-        assert_eq!(plate.mode, Mode::Baseplate);
-        assert_eq!(
-            plate.bins[0].split_lines, run.plate_split_lines,
-            "the window rebuilds the plate on the lines the export cut it on"
-        );
-        for line in &run.plate_split_lines {
             assert!(
-                spans(&run.parts, *line),
-                "no bin piece spans the plate's seam at {line:?}, so the plate's pieces are held \
-                 together by nothing"
+                !run.plate_split_lines.is_empty(),
+                "nor does the plate that spans them"
             );
+            assert!(run.interlocked(), "the two bodies share a cut line");
+            assert_eq!(
+                run.plate_stagger_cost, 0,
+                "staggering this plate costs it no piece"
+            );
+            for line in &run.split_lines {
+                assert!(
+                    spans(&run.plate_parts, *line),
+                    "no baseplate piece spans the bin's seam at {line:?}, so the bin's pieces are \
+                     held together by nothing"
+                );
+            }
+            let plate = run
+                .plate_params
+                .as_ref()
+                .expect("a fitted drawer ships its grid");
+            assert_eq!(plate.mode, Mode::Baseplate);
+            assert_eq!(
+                plate.bins[0].split_lines, run.plate_split_lines,
+                "the window rebuilds the plate on the lines the export cut it on"
+            );
+            for line in &run.plate_split_lines {
+                assert!(
+                    spans(&run.parts, *line),
+                    "no bin piece spans the plate's seam at {line:?}, so the plate's pieces are held \
+                     together by nothing"
+                );
+            }
         }
     }
 
-    /// The plate is measured where it reaches to, not over the cells it covers,
-    /// so its own plan puts every piece on the bed -- the flange included.
-    #[test]
-    fn every_staggered_baseplate_piece_prints() {
-        let spec = input::parse(LONG).expect("the fixture is a valid run");
-        let run = fit(spec, FitMode::Walls).expect("a seven-cell drawer builds");
+    both_kernels! {
+        /// The plate is measured where it reaches to, not over the cells it covers,
+        /// so its own plan puts every piece on the bed -- the flange included.
+        fn every_staggered_baseplate_piece_prints<K>() {
+            let spec = input::parse(LONG).expect("the fixture is a valid run");
+            let run = fit::<K>(spec, FitMode::Walls).expect("a seven-cell drawer builds");
 
-        assert_eq!(run.baseplate.len(), run.plate_parts.len());
-        for piece in &run.baseplate {
-            let (lo_x, width, lo_y, depth) = extent(piece);
-            let fit = run.spec.printer.bed_fit_mm(width - lo_x, depth - lo_y);
-            assert!(
-                fit.fits,
-                "{} measures {} x {} mm, which the bed the seams were placed for does not take",
-                piece.name,
-                width - lo_x,
-                depth - lo_y
-            );
+            assert_eq!(run.baseplate.len(), run.plate_parts.len());
+            for piece in &run.baseplate {
+                let (lo_x, width, lo_y, depth) = extent::<K>(piece);
+                let fit = run.spec.printer.bed_fit_mm(width - lo_x, depth - lo_y);
+                assert!(
+                    fit.fits,
+                    "{} measures {} x {} mm, which the bed the seams were placed for does not take",
+                    piece.name,
+                    width - lo_x,
+                    depth - lo_y
+                );
+            }
         }
     }
 
@@ -2273,229 +2144,170 @@ size = [30, 30]
 ";
 
     /// The XY extent of a built piece, as `(min_x, max_x, min_y, max_y)`.
-    fn extent(piece: &BinPiece) -> (f64, f64, f64, f64) {
-        #[cfg(feature = "occt")]
-        {
-            let b = piece.solid.bounds().expect("built OCCT piece has bounds");
-            return (b.min[0], b.max[0], b.min[1], b.max[1]);
+    fn extent<K: MeshKernel>(piece: &BinPiece<K::Shape>) -> (f64, f64, f64, f64) {
+        let b = K::bounds(&piece.solid).expect("a built piece has bounds");
+        (b.min[0], b.max[0], b.min[1], b.max[1])
+    }
+
+    both_kernels! {
+        /// The plate is the body that touches the drawer walls, so it is the body
+        /// that spans it: the drawer's leftover millimetres become a flange, half on
+        /// each side, and the bin inside it is untouched.
+        fn the_baseplate_spans_the_drawer_the_bin_is_only_cells_of<K>() {
+            let spec = input::parse(OVERSIZE).expect("the fixture is a valid run");
+            let run = fit::<K>(spec, FitMode::Walls).expect("a two-cell drawer of four blocks builds");
+
+            assert_eq!((run.grid.cols, run.grid.rows), (2, 2));
+            assert!(
+                (run.grid.margin_x - 16.0).abs() < 1e-9 && (run.grid.margin_y - 16.0).abs() < 1e-9,
+                "a 100 mm drawer of 42 mm cells leaves 16 mm over, not {:?}",
+                run.grid
+            );
+            assert_eq!(
+                run.baseplate.len(),
+                1,
+                "a two-cell plate fits the bed whole"
+            );
+            let (lx, hx, ly, hy) = extent::<K>(&run.baseplate[0]);
+            assert!(
+                (hx - lx - run.spec.drawer_width).abs() < 0.3
+                    && (hy - ly - run.spec.drawer_depth).abs() < 0.3,
+                "the plate measures {} x {} mm in a {} x {} mm drawer",
+                hx - lx,
+                hy - ly,
+                run.spec.drawer_width,
+                run.spec.drawer_depth
+            );
+            assert!(
+                (lx + 8.0).abs() < 0.3 && (hx - (2.0 * gridfinity::GRID_PITCH + 8.0)).abs() < 0.3,
+                "the flange is half the margin on each side, leaving the grid centred, not {lx}..{hx}"
+            );
+
+            assert_eq!(run.params.plate_margin_x, 0.0);
+            assert_eq!(run.params.plate_margin_y, 0.0);
+            let (blx, bhx, _, _) = extent::<K>(&run.pieces[0]);
+            assert!(
+                (blx - 0.25).abs() < 0.2 && (bhx - (2.0 * gridfinity::GRID_PITCH - 0.25)).abs() < 0.2,
+                "the bin is the cells it always was, {blx}..{bhx}"
+            );
         }
-        #[cfg(not(feature = "occt"))]
-        {
-            piece.solid.verts.iter().fold(
-                (
-                    f64::INFINITY,
-                    f64::NEG_INFINITY,
-                    f64::INFINITY,
-                    f64::NEG_INFINITY,
-                ),
-                |(lx, hx, ly, hy), v| {
-                    (
-                        lx.min(v.point.x),
-                        hx.max(v.point.x),
-                        ly.min(v.point.y),
-                        hy.max(v.point.y),
-                    )
-                },
-            )
+    }
+
+    both_kernels! {
+        fn builds_no_baseplate_when_the_file_turns_it_off<K>() {
+            let text = SMALL.replace(
+                "effort = \"quick\"",
+                "effort = \"quick\"
+        baseplate = false",
+            );
+            let spec = input::parse(&text).expect("baseplate is a setting");
+            let run = fit::<K>(spec, FitMode::Walls).expect("a two-cell drawer of four blocks builds");
+            assert!(run.baseplate.is_empty());
+            assert!(
+                run.plate_params.is_none(),
+                "there is no plate for --view to show either"
+            );
+            assert_eq!(run.all_pieces().len(), run.pieces.len());
         }
     }
 
-    /// The plate is the body that touches the drawer walls, so it is the body
-    /// that spans it: the drawer's leftover millimetres become a flange, half on
-    /// each side, and the bin inside it is untouched.
-    #[test]
-    fn the_baseplate_spans_the_drawer_the_bin_is_only_cells_of() {
-        let spec = input::parse(OVERSIZE).expect("the fixture is a valid run");
-        let run = fit(spec, FitMode::Walls).expect("a two-cell drawer of four blocks builds");
+    both_kernels! {
+        /// The point of stating the cavity: space no object was packed into is
+        /// material, not an open pocket of air nothing can reach. Read off the
+        /// finished B-rep, so it is the solid that says so and not the packer's
+        /// own bookkeeping.
+        ///
+        /// The fixture has leftover to find -- four 30 mm blocks in a drawer half
+        /// again as wide as it is deep leave a column of it no compartment reaches,
+        /// wider than settling will absorb -- and the sweep asserts it found some
+        /// before asserting it is solid, since on a drawer packed full the check
+        /// would pass vacuously.
+        fn builds_one_piece_per_partition_cell_set<K>() {
+            let spec = input::parse(SMALL).expect("the fixture is a valid run");
+            let run = fit::<K>(spec, FitMode::Walls).expect("a two-cell drawer of four blocks builds");
 
-        assert_eq!((run.grid.cols, run.grid.rows), (2, 2));
-        assert!(
-            (run.grid.margin_x - 16.0).abs() < 1e-9 && (run.grid.margin_y - 16.0).abs() < 1e-9,
-            "a 100 mm drawer of 42 mm cells leaves 16 mm over, not {:?}",
-            run.grid
-        );
-        assert_eq!(
-            run.baseplate.len(),
-            1,
-            "a two-cell plate fits the bed whole"
-        );
-        let (lx, hx, ly, hy) = extent(&run.baseplate[0]);
-        assert!(
-            (hx - lx - run.spec.drawer_width).abs() < 0.3
-                && (hy - ly - run.spec.drawer_depth).abs() < 0.3,
-            "the plate measures {} x {} mm in a {} x {} mm drawer",
-            hx - lx,
-            hy - ly,
-            run.spec.drawer_width,
-            run.spec.drawer_depth
-        );
-        assert!(
-            (lx + 8.0).abs() < 0.3 && (hx - (2.0 * gridfinity::GRID_PITCH + 8.0)).abs() < 0.3,
-            "the flange is half the margin on each side, leaving the grid centred, not {lx}..{hx}"
-        );
-
-        assert_eq!(run.params.plate_margin_x, 0.0);
-        assert_eq!(run.params.plate_margin_y, 0.0);
-        let (blx, bhx, _, _) = extent(&run.pieces[0]);
-        assert!(
-            (blx - 0.25).abs() < 0.2 && (bhx - (2.0 * gridfinity::GRID_PITCH - 0.25)).abs() < 0.2,
-            "the bin is the cells it always was, {blx}..{bhx}"
-        );
+            assert_eq!(run.pieces.len(), run.parts.len());
+            assert!(
+                run.split_lines.is_empty() && run.pieces.len() == 1,
+                "an 84 mm bin fits every profile's bed, so it is not split"
+            );
+            let mut covered: Vec<GridCell> = run.parts.iter().flat_map(|p| p.cells.clone()).collect();
+            covered.sort_by_key(|c| (c.y, c.x));
+            let mut want = run.cells.clone();
+            want.sort_by_key(|c| (c.y, c.x));
+            assert_eq!(
+                covered, want,
+                "the pieces must partition the bin's cells exactly, covering each once"
+            );
+        }
     }
 
-    #[test]
-    fn builds_no_baseplate_when_the_file_turns_it_off() {
-        let text = SMALL.replace(
-            "effort = \"quick\"",
-            "effort = \"quick\"
-baseplate = false",
-        );
-        let spec = input::parse(&text).expect("baseplate is a setting");
-        let run = fit(spec, FitMode::Walls).expect("a two-cell drawer of four blocks builds");
-        assert!(run.baseplate.is_empty());
-        assert!(
-            run.plate_params.is_none(),
-            "there is no plate for --view to show either"
-        );
-        assert_eq!(run.all_pieces().len(), run.pieces.len());
-    }
+    both_kernels! {
+        /// Every piece a run writes is one lump of material with nothing floating
+        /// beside it. `carve_to_cells` asserts this as it produces each piece, so
+        /// reaching here at all is most of the check; what this adds is that the
+        /// report's own copy of the numbers agrees with the solids it was read off,
+        /// since a report that recomputed them could disagree with what was written.
+        fn every_piece_it_writes_is_one_sound_body<K>() {
+            let spec = input::parse(SMALL).expect("the fixture is a valid run");
+            let run = fit::<K>(spec, FitMode::Walls).expect("a two-cell drawer of four blocks builds");
 
-    /// The point of stating the cavity: space no object was packed into is
-    /// material, not an open pocket of air nothing can reach. Read off the
-    /// finished B-rep, so it is the solid that says so and not the packer's
-    /// own bookkeeping.
-    ///
-    /// The fixture has leftover to find -- four 30 mm blocks in a drawer half
-    /// again as wide as it is deep leave a column of it no compartment reaches,
-    /// wider than settling will absorb -- and the sweep asserts it found some
-    /// before asserting it is solid, since on a drawer packed full the check
-    /// would pass vacuously.
-    #[cfg(not(feature = "occt"))]
-    #[test]
-    fn the_space_no_object_was_packed_into_is_solid() {
-        let spec = input::parse(
-            &ROOMY.replace("effort = \"quick\"", "effort = \"quick\"\ntidy_absorb = 0"),
-        )
-        .expect("the fixture is a valid run");
-        let run = fit(spec, FitMode::Walls).expect("a three-cell drawer of four blocks builds");
-        let floors = compartment_floors(&run.pieces[0].solid);
-
-        let claimed = |p: Vec2| {
-            run.result.placements.iter().any(|pl| {
-                pl.parts
-                    .iter()
-                    .any(|r| p.x >= r.x && p.x <= r.right() && p.y >= r.y && p.y <= r.bottom())
-            })
-        };
-        let steps = 60;
-        let mut unclaimed = 0;
-        for i in 0..=steps {
-            for j in 0..=steps {
-                let p = Vec2::new(
-                    run.area.x + run.area.width * f64::from(i) / f64::from(steps),
-                    run.area.y + run.area.depth * f64::from(j) / f64::from(steps),
+            let pieces = run.all_pieces();
+            assert_eq!(run.soundness.len(), pieces.len());
+            for (piece, sound) in pieces.iter().zip(&run.soundness) {
+                assert_eq!(sound.name, piece.name);
+                assert_eq!(
+                    sound.shells, 1,
+                    "{} is one rectangular slab of cells, so it is one shell",
+                    piece.name
                 );
-                if claimed(p) {
-                    continue;
-                }
-                unclaimed += 1;
-                assert!(
-                    !floors.iter().any(|f| point_in_polygon(f, p)),
-                    "{p:?} is in the packing area, in no claim, and yet stands on a compartment floor"
-                );
+                let buffer = K::render_buffer(piece.solid, 0.08).expect("sound body tessellates");
+                let corners = buffer.len() / gridfinity_render::KERNEL_STRIDE;
+                assert_eq!(sound.faces, corners / 3);
+                assert_eq!(sound.edges, corners);
+                assert_eq!(sound.verts, corners);
+                assert_positive_shells::<K>(piece.solid, piece.name);
             }
         }
-        assert!(
-            unclaimed > 0,
-            "the fixture packs the drawer full, so it cannot tell filled leftover from hollow"
-        );
-    }
-    #[test]
-    fn builds_one_piece_per_partition_cell_set() {
-        let spec = input::parse(SMALL).expect("the fixture is a valid run");
-        let run = fit(spec, FitMode::Walls).expect("a two-cell drawer of four blocks builds");
-
-        assert_eq!(run.pieces.len(), run.parts.len());
-        assert!(
-            run.split_lines.is_empty() && run.pieces.len() == 1,
-            "an 84 mm bin fits every profile's bed, so it is not split"
-        );
-        let mut covered: Vec<GridCell> = run.parts.iter().flat_map(|p| p.cells.clone()).collect();
-        covered.sort_by_key(|c| (c.y, c.x));
-        let mut want = run.cells.clone();
-        want.sort_by_key(|c| (c.y, c.x));
-        assert_eq!(
-            covered, want,
-            "the pieces must partition the bin's cells exactly, covering each once"
-        );
     }
 
-    /// Every piece a run writes is one lump of material with nothing floating
-    /// beside it. `carve_to_cells` asserts this as it produces each piece, so
-    /// reaching here at all is most of the check; what this adds is that the
-    /// report's own copy of the numbers agrees with the solids it was read off,
-    /// since a report that recomputed them could disagree with what was written.
-    #[test]
-    fn every_piece_it_writes_is_one_sound_body() {
-        let spec = input::parse(SMALL).expect("the fixture is a valid run");
-        let run = fit(spec, FitMode::Walls).expect("a two-cell drawer of four blocks builds");
+    both_kernels! {
+        /// The bin is hollowed to the pockets and carries no divider at all: a
+        /// divider is what a *walked* cavity leaves between two compartments, and a
+        /// stated cavity needs none.
+        fn carries_the_packed_compartments_into_the_params_it_builds<K>() {
+            let spec = input::parse(SMALL).expect("the fixture is a valid run");
+            let run = fit::<K>(spec, FitMode::Walls).expect("a two-cell drawer of four blocks builds");
 
-        let pieces = run.all_pieces();
-        assert_eq!(run.soundness.len(), pieces.len());
-        for (piece, sound) in pieces.iter().zip(&run.soundness) {
-            assert_eq!(sound.name, piece.name);
-            assert_eq!(
-                sound.shells, 1,
-                "{} is one rectangular slab of cells, so it is one shell",
-                piece.name
-            );
-            let mesh = piece
-                .solid
-                .tessellate(0.08)
-                .expect("sound body tessellates");
-            assert_eq!(sound.faces, mesh.tri_count());
-            assert_eq!(sound.edges, mesh.indices.len());
-            assert_eq!(sound.verts, mesh.positions.len());
-            assert_positive_shells(piece.solid, piece.name);
-        }
-    }
-
-    /// The bin is hollowed to the pockets and carries no divider at all: a
-    /// divider is what a *walked* cavity leaves between two compartments, and a
-    /// stated cavity needs none.
-    #[test]
-    fn carries_the_packed_compartments_into_the_params_it_builds() {
-        let spec = input::parse(SMALL).expect("the fixture is a valid run");
-        let run = fit(spec, FitMode::Walls).expect("a two-cell drawer of four blocks builds");
-
-        assert!(
-            run.params.inner_walls.is_empty(),
-            "a stated cavity needs no divider, but the bin carries {}",
-            run.params.inner_walls.len()
-        );
-        assert_eq!(run.params.bins.len(), 1);
-        assert_eq!(run.params.bins[0].cells, run.cells);
-        assert_eq!(run.params.bins[0].pockets.len(), run.pockets.len());
-        assert_eq!(
-            run.pockets.len(),
-            run.result.placements.len(),
-            "every block of this fixture is a single box, so it is a single pocket"
-        );
-        let inset = run.spec.divider_thickness / 2.0;
-        for (pocket, placement) in run.pockets.iter().zip(&run.result.placements) {
-            let claim = placement.parts[0];
             assert!(
-                (pocket.x - (claim.x + inset)).abs() < 1e-9
-                    && (pocket.width - (claim.width - 2.0 * inset)).abs() < 1e-9,
-                "a pocket is its claim inset by half a divider, but {pocket:?} came from {claim:?}"
+                run.params.inner_walls.is_empty(),
+                "a stated cavity needs no divider, but the bin carries {}",
+                run.params.inner_walls.len()
             );
+            assert_eq!(run.params.bins.len(), 1);
+            assert_eq!(run.params.bins[0].cells, run.cells);
+            assert_eq!(run.params.bins[0].pockets.len(), run.pockets.len());
+            assert_eq!(
+                run.pockets.len(),
+                run.result.placements.len(),
+                "every block of this fixture is a single box, so it is a single pocket"
+            );
+            let inset = run.spec.divider_thickness / 2.0;
+            for (pocket, placement) in run.pockets.iter().zip(&run.result.placements) {
+                let claim = placement.parts[0];
+                assert!(
+                    (pocket.x - (claim.x + inset)).abs() < 1e-9
+                        && (pocket.width - (claim.width - 2.0 * inset)).abs() < 1e-9,
+                    "a pocket is its claim inset by half a divider, but {pocket:?} came from {claim:?}"
+                );
+            }
         }
     }
 
     #[test]
     fn refuses_a_drawer_too_small_for_one_cell() {
         let spec = input::parse("[drawer]\nwidth = 40\ndepth = 40\n").expect("a valid run");
-        let Err(err) = fit(spec, FitMode::Walls) else {
+        let Err(err) = fit::<OcctFeatures>(spec, FitMode::Walls) else {
             panic!("40 mm does not hold a 42 mm cell, so there is no bin to build");
         };
         assert!(err.contains("42 mm Gridfinity cell"), "{err}");
@@ -2573,184 +2385,187 @@ size =   [40, 60]
 subbin = [40, \"\", 12]
 ";
 
-    /// The pinned axis comes out at exactly the interior the file states, the
-    /// open one fills whatever the compartment grew to, and the insert stands
-    /// its own clearance inside that compartment on both.
-    ///
-    /// This is the whole of what a subbin promises, stated against the built
-    /// geometry: the interior is read off the solid's own declaration, the
-    /// compartment off the settled claim, and the two are compared rather than
-    /// re-derived from one another.
-    #[test]
-    fn an_insert_is_the_interior_it_states_inside_the_compartment_it_stands_in() {
-        let run = fit(
-            input::parse(INSERTED).expect("the fixture is a valid run"),
-            FitMode::Walls,
-        )
-        .expect("one object with an insert builds");
+    both_kernels! {
+        /// The pinned axis comes out at exactly the interior the file states, the
+        /// open one fills whatever the compartment grew to, and the insert stands
+        /// its own clearance inside that compartment on both.
+        ///
+        /// This is the whole of what a subbin promises, stated against the built
+        /// geometry: the interior is read off the solid's own declaration, the
+        /// compartment off the settled claim, and the two are compared rather than
+        /// re-derived from one another.
+        fn an_insert_is_the_interior_it_states_inside_the_compartment_it_stands_in<K>() {
+            let run = fit::<K>(
+                input::parse(INSERTED).expect("the fixture is a valid run"),
+                FitMode::Walls,
+            )
+            .expect("one object with an insert builds");
 
-        assert_eq!(run.subbins.len(), 1, "one placed instance is one insert");
-        let insert = &run.subbins[0];
-        let spec = insert.spec;
-        let wall = run.spec.subbin_wall_thickness;
-        assert!(
-            (spec.interior_width - 40.0).abs() < 1e-9,
-            "the file pins the width at 40 mm, but the insert came out {} mm",
-            spec.interior_width
-        );
-        assert!(
-            (spec.interior_height - 12.0).abs() < 1e-9,
-            "the file pins the height at 12 mm, but the insert came out {} mm",
-            spec.interior_height
-        );
-        assert!(
-            (spec.outer_width - (spec.interior_width + 2.0 * wall)).abs() < 1e-9
-                && (spec.outer_depth - (spec.interior_depth + 2.0 * wall)).abs() < 1e-9,
-            "a pinned axis leaves the walls their stated {wall} mm, but the insert is {} x {} mm \
-             around {} x {} mm",
-            spec.outer_width,
-            spec.outer_depth,
-            spec.interior_width,
-            spec.interior_depth
-        );
-
-        let compartment = parts_bounds(&inflate_parts(
-            &run.result.placements[0].parts,
-            -run.spec.divider_thickness / 2.0,
-        ));
-        assert!(
-            spec.interior_depth > 61.0,
-            "settling did not grow this compartment past the 60 mm object, so the test cannot see \
-             whether the open axis follows it -- the insert's interior is {} mm deep",
-            spec.interior_depth
-        );
-        for (axis, outer, pocket) in [
-            ("width", spec.outer_width, compartment.width),
-            ("depth", spec.outer_depth, compartment.depth),
-        ] {
+            assert_eq!(run.subbins.len(), 1, "one placed instance is one insert");
+            let insert = &run.subbins[0];
+            let spec = insert.spec;
+            let wall = run.spec.subbin_wall_thickness;
             assert!(
-                (pocket - outer - 2.0 * run.spec.subbin_clearance).abs() < 1e-9,
-                "the insert is {outer} mm in {axis} inside a {pocket} mm compartment, which is not \
-                 the {} mm clearance it is meant to stand inside",
-                run.spec.subbin_clearance
+                (spec.interior_width - 40.0).abs() < 1e-9,
+                "the file pins the width at 40 mm, but the insert came out {} mm",
+                spec.interior_width
+            );
+            assert!(
+                (spec.interior_height - 12.0).abs() < 1e-9,
+                "the file pins the height at 12 mm, but the insert came out {} mm",
+                spec.interior_height
+            );
+            assert!(
+                (spec.outer_width - (spec.interior_width + 2.0 * wall)).abs() < 1e-9
+                    && (spec.outer_depth - (spec.interior_depth + 2.0 * wall)).abs() < 1e-9,
+                "a pinned axis leaves the walls their stated {wall} mm, but the insert is {} x {} mm \
+                 around {} x {} mm",
+                spec.outer_width,
+                spec.outer_depth,
+                spec.interior_width,
+                spec.interior_depth
+            );
+
+            let compartment = parts_bounds(&inflate_parts(
+                &run.result.placements[0].parts,
+                -run.spec.divider_thickness / 2.0,
+            ));
+            assert!(
+                spec.interior_depth > 61.0,
+                "settling did not grow this compartment past the 60 mm object, so the test cannot see \
+                 whether the open axis follows it -- the insert's interior is {} mm deep",
+                spec.interior_depth
+            );
+            for (axis, outer, pocket) in [
+                ("width", spec.outer_width, compartment.width),
+                ("depth", spec.outer_depth, compartment.depth),
+            ] {
+                assert!(
+                    (pocket - outer - 2.0 * run.spec.subbin_clearance).abs() < 1e-9,
+                    "the insert is {outer} mm in {axis} inside a {pocket} mm compartment, which is not \
+                     the {} mm clearance it is meant to stand inside",
+                    run.spec.subbin_clearance
+                );
+            }
+            assert!(
+                (spec.chamfer - run.floor_fillet).abs() < 1e-9 && spec.floor >= spec.chamfer,
+                "the insert's chamfer is the compartment's own floor blend, standing in a floor at \
+                 least as thick"
+            );
+
+            let written: Vec<&str> = run.all_pieces().iter().map(|b| b.name).collect();
+            assert!(
+                written.contains(&insert.name.as_str()),
+                "the insert is a body the run writes and the Soundness section accounts for, but              {written:?} does not name {}",
+                insert.name
+            );
+            assert_eq!(run.soundness.len(), written.len());
+        }
+    }
+
+    both_kernels! {
+        /// The object stands in its insert, not on the compartment floor: centred in
+        /// the interior and lifted by the insert's own floor.
+        fn an_object_with_an_insert_is_drawn_standing_in_it<K>() {
+            let run = fit::<K>(
+                input::parse(INSERTED).expect("the fixture is a valid run"),
+                FitMode::Walls,
+            )
+            .expect("one object with an insert builds");
+            let spec = run.subbins[0].spec;
+            let boxes = object_boxes(&run);
+            assert_eq!(boxes.len(), 1);
+            let b = &boxes[0];
+            assert!(
+                (b.min.z - (spec.z + spec.floor)).abs() < 1e-9,
+                "the battery stands at z = {} rather than on the insert floor at {}",
+                b.min.z,
+                spec.z + spec.floor
+            );
+            let (w, d) = (b.max.x - b.min.x, b.max.y - b.min.y);
+            assert!(
+                (w - 40.0).abs() < 1e-9 && (d - 60.0).abs() < 1e-9,
+                "the battery is drawn {w} x {d} mm, not the 40 x 60 mm it was declared as"
+            );
+            assert!(
+                b.min.x >= spec.x + spec.walls().0 - 1e-9
+                    && b.max.x <= spec.x + spec.outer_width - spec.walls().0 + 1e-9,
+                "the battery is drawn outside the interior that holds it"
             );
         }
-        assert!(
-            (spec.chamfer - run.floor_fillet).abs() < 1e-9 && spec.floor >= spec.chamfer,
-            "the insert's chamfer is the compartment's own floor blend, standing in a floor at \
-             least as thick"
-        );
-
-        let written: Vec<&str> = run.all_pieces().iter().map(|b| b.name).collect();
-        assert!(
-            written.contains(&insert.name.as_str()),
-            "the insert is a body the run writes and the Soundness section accounts for, but              {written:?} does not name {}",
-            insert.name
-        );
-        assert_eq!(run.soundness.len(), written.len());
     }
 
-    /// The object stands in its insert, not on the compartment floor: centred in
-    /// the interior and lifted by the insert's own floor.
-    #[test]
-    fn an_object_with_an_insert_is_drawn_standing_in_it() {
-        let run = fit(
-            input::parse(INSERTED).expect("the fixture is a valid run"),
-            FitMode::Walls,
-        )
-        .expect("one object with an insert builds");
-        let spec = run.subbins[0].spec;
-        let boxes = object_boxes(&run);
-        assert_eq!(boxes.len(), 1);
-        let b = &boxes[0];
-        assert!(
-            (b.min.z - (spec.z + spec.floor)).abs() < 1e-9,
-            "the battery stands at z = {} rather than on the insert floor at {}",
-            b.min.z,
-            spec.z + spec.floor
-        );
-        let (w, d) = (b.max.x - b.min.x, b.max.y - b.min.y);
-        assert!(
-            (w - 40.0).abs() < 1e-9 && (d - 60.0).abs() < 1e-9,
-            "the battery is drawn {w} x {d} mm, not the 40 x 60 mm it was declared as"
-        );
-        assert!(
-            b.min.x >= spec.x + spec.walls().0 - 1e-9
-                && b.max.x <= spec.x + spec.outer_width - spec.walls().0 + 1e-9,
-            "the battery is drawn outside the interior that holds it"
-        );
-    }
+    both_kernels! {
+        /// A drawn object is the object, not the compartment the fit gave it.
+        ///
+        /// `settle` absorbs leftover into a claim after the packer is done with it,
+        /// so `claim - claim_margin` is the compartment and can be many times the
+        /// object -- at `tidy_absorb = 100` this one's compartment is the better
+        /// part of the drawer. The box must still measure 30 x 20 mm, and must still
+        /// stand inside that compartment.
+        ///
+        /// The second half is the regression guard in the other direction: with
+        /// nothing absorbed the compartment *is* the object, and the box must be
+        /// exactly where deflating the claim always put it.
+        fn an_object_is_drawn_at_its_own_size_however_much_its_compartment_grew<K>() {
+            let settled = fit::<K>(
+                input::parse(ROOMY_ONE).expect("the fixture is a valid run"),
+                FitMode::Walls,
+            )
+            .expect("one small object in a 100 mm drawer builds");
+            assert!(
+                settled.absorbed > 0,
+                "the fixture is meant to settle its one claim"
+            );
 
-    /// A drawn object is the object, not the compartment the fit gave it.
-    ///
-    /// `settle` absorbs leftover into a claim after the packer is done with it,
-    /// so `claim - claim_margin` is the compartment and can be many times the
-    /// object -- at `tidy_absorb = 100` this one's compartment is the better
-    /// part of the drawer. The box must still measure 30 x 20 mm, and must still
-    /// stand inside that compartment.
-    ///
-    /// The second half is the regression guard in the other direction: with
-    /// nothing absorbed the compartment *is* the object, and the box must be
-    /// exactly where deflating the claim always put it.
-    #[test]
-    fn an_object_is_drawn_at_its_own_size_however_much_its_compartment_grew() {
-        let settled = fit(
-            input::parse(ROOMY_ONE).expect("the fixture is a valid run"),
-            FitMode::Walls,
-        )
-        .expect("one small object in a 100 mm drawer builds");
-        assert!(
-            settled.absorbed > 0,
-            "the fixture is meant to settle its one claim"
-        );
+            let boxes = object_boxes(&settled);
+            assert_eq!(boxes.len(), 1);
+            let b = &boxes[0];
+            let (w, d) = (b.max.x - b.min.x, b.max.y - b.min.y);
+            assert!(
+                (w - 30.0).abs() < 1e-9 && (d - 20.0).abs() < 1e-9,
+                "the widget is drawn {w} x {d} mm, not the 30 x 20 mm it was declared as"
+            );
+            let claim = parts_bounds(&settled.result.placements[0].parts);
+            let compartment = parts_bounds(&inflate_parts(&[claim], -settled.claim_margin));
+            assert!(
+                compartment.width > w + 1.0 && compartment.depth > d + 1.0,
+                "settling did not grow this compartment, so the test cannot see the defect"
+            );
+            assert!(
+                b.min.x >= compartment.x - 1e-9
+                    && b.min.y >= compartment.y - 1e-9
+                    && b.max.x <= compartment.right() + 1e-9
+                    && b.max.y <= compartment.bottom() + 1e-9,
+                "the widget is drawn outside the compartment the fit gave it"
+            );
 
-        let boxes = object_boxes(&settled);
-        assert_eq!(boxes.len(), 1);
-        let b = &boxes[0];
-        let (w, d) = (b.max.x - b.min.x, b.max.y - b.min.y);
-        assert!(
-            (w - 30.0).abs() < 1e-9 && (d - 20.0).abs() < 1e-9,
-            "the widget is drawn {w} x {d} mm, not the 30 x 20 mm it was declared as"
-        );
-        let claim = parts_bounds(&settled.result.placements[0].parts);
-        let compartment = parts_bounds(&inflate_parts(&[claim], -settled.claim_margin));
-        assert!(
-            compartment.width > w + 1.0 && compartment.depth > d + 1.0,
-            "settling did not grow this compartment, so the test cannot see the defect"
-        );
-        assert!(
-            b.min.x >= compartment.x - 1e-9
-                && b.min.y >= compartment.y - 1e-9
-                && b.max.x <= compartment.right() + 1e-9
-                && b.max.y <= compartment.bottom() + 1e-9,
-            "the widget is drawn outside the compartment the fit gave it"
-        );
-
-        let unsettled = fit(
-            input::parse(&ROOMY_ONE.replace("tidy_absorb = 100", "tidy_absorb = 0"))
-                .expect("the fixture is a valid run"),
-            FitMode::Walls,
-        )
-        .expect("the same drawer builds without settling");
-        assert_eq!(
-            unsettled.absorbed, 0,
-            "nothing is absorbed at tidy_absorb = 0"
-        );
-        let plain = object_boxes(&unsettled);
-        let deflated = inflate_parts(
-            &unsettled.result.placements[0].parts,
-            -unsettled.claim_margin,
-        );
-        assert!(
-            (plain[0].min.x - deflated[0].x).abs() < 1e-9
-                && (plain[0].min.y - deflated[0].y).abs() < 1e-9,
-            "with nothing absorbed the object is exactly the deflated claim, but it is drawn at \
-             ({}, {}) against ({}, {})",
-            plain[0].min.x,
-            plain[0].min.y,
-            deflated[0].x,
-            deflated[0].y
-        );
+            let unsettled = fit::<K>(
+                input::parse(&ROOMY_ONE.replace("tidy_absorb = 100", "tidy_absorb = 0"))
+                    .expect("the fixture is a valid run"),
+                FitMode::Walls,
+            )
+            .expect("the same drawer builds without settling");
+            assert_eq!(
+                unsettled.absorbed, 0,
+                "nothing is absorbed at tidy_absorb = 0"
+            );
+            let plain = object_boxes(&unsettled);
+            let deflated = inflate_parts(
+                &unsettled.result.placements[0].parts,
+                -unsettled.claim_margin,
+            );
+            assert!(
+                (plain[0].min.x - deflated[0].x).abs() < 1e-9
+                    && (plain[0].min.y - deflated[0].y).abs() < 1e-9,
+                "with nothing absorbed the object is exactly the deflated claim, but it is drawn at \
+                 ({}, {}) against ({}, {})",
+                plain[0].min.x,
+                plain[0].min.y,
+                deflated[0].x,
+                deflated[0].y
+            );
+        }
     }
 
     /// One long thin object in a drawer with room to spare, held to its own
@@ -2770,215 +2585,219 @@ size = [45, 124]
 max_size = [45, \"\"]
 ";
 
-    /// `max_size` is what an object says when growing its compartment would stop
-    /// the compartment holding it still.
-    ///
-    /// Settling grows a compartment into whatever leftover faces it, which for a
-    /// battery in a roomy drawer means a pocket it can lie over at an angle in.
-    /// Held to its own 45 mm width, the compartment comes back to 45 mm plus the
-    /// clearance and fillet the claim reserves -- and the axis left unstated
-    /// still takes everything settling gave it, because a battery that slides
-    /// along its own length is still a battery you can pick up by the end.
-    #[test]
-    fn an_object_held_to_a_max_size_keeps_its_compartment_snug() {
-        let held = fit(
-            input::parse(SNUG).expect("the fixture is a valid run"),
-            FitMode::Walls,
-        )
-        .expect("one object in a 200 mm drawer builds");
-        assert_eq!(held.clamped, 1, "the one compartment was pulled back");
+    both_kernels! {
+        /// `max_size` is what an object says when growing its compartment would stop
+        /// the compartment holding it still.
+        ///
+        /// Settling grows a compartment into whatever leftover faces it, which for a
+        /// battery in a roomy drawer means a pocket it can lie over at an angle in.
+        /// Held to its own 45 mm width, the compartment comes back to 45 mm plus the
+        /// clearance and fillet the claim reserves -- and the axis left unstated
+        /// still takes everything settling gave it, because a battery that slides
+        /// along its own length is still a battery you can pick up by the end.
+        fn an_object_held_to_a_max_size_keeps_its_compartment_snug<K>() {
+            let held = fit::<K>(
+                input::parse(SNUG).expect("the fixture is a valid run"),
+                FitMode::Walls,
+            )
+            .expect("one object in a 200 mm drawer builds");
+            assert_eq!(held.clamped, 1, "the one compartment was pulled back");
 
-        let boxes = object_boxes(&held);
-        assert_eq!(boxes.len(), 1);
-        let compartment = parts_bounds(&inflate_parts(
-            &held.result.placements[0].parts,
-            -held.claim_margin,
-        ));
-        let placed = &held.result.placements[0];
-        let held_axis = match placed.rotation {
-            Rotation::Deg90 | Rotation::Deg270 => compartment.depth,
-            Rotation::Deg0 | Rotation::Deg180 => compartment.width,
-        };
-        assert!(
-            (held_axis - 45.0).abs() < 1e-6,
-            "the battery's compartment is {held_axis} mm across its own width, not the 45 mm it \
-             was held to -- rotation {:?}",
-            placed.rotation
-        );
+            let boxes = object_boxes(&held);
+            assert_eq!(boxes.len(), 1);
+            let compartment = parts_bounds(&inflate_parts(
+                &held.result.placements[0].parts,
+                -held.claim_margin,
+            ));
+            let placed = &held.result.placements[0];
+            let held_axis = match placed.rotation {
+                Rotation::Deg90 | Rotation::Deg270 => compartment.depth,
+                Rotation::Deg0 | Rotation::Deg180 => compartment.width,
+            };
+            assert!(
+                (held_axis - 45.0).abs() < 1e-6,
+                "the battery's compartment is {held_axis} mm across its own width, not the 45 mm it \
+                 was held to -- rotation {:?}",
+                placed.rotation
+            );
 
-        let loose = fit(
-            input::parse(&SNUG.replace("max_size = [45, \"\"]", "")).expect("valid"),
-            FitMode::Walls,
-        )
-        .expect("the same drawer builds unheld");
-        assert_eq!(loose.clamped, 0);
-        let grew = parts_bounds(&inflate_parts(
-            &loose.result.placements[0].parts,
-            -loose.claim_margin,
-        ));
-        let loose_axis = match loose.result.placements[0].rotation {
-            Rotation::Deg90 | Rotation::Deg270 => grew.depth,
-            Rotation::Deg0 | Rotation::Deg180 => grew.width,
-        };
-        assert!(
-            loose_axis > 45.0 + 1.0,
-            "without the limit the same compartment grows to {loose_axis} mm, so the test can see \
-             the difference"
-        );
+            let loose = fit::<K>(
+                input::parse(&SNUG.replace("max_size = [45, \"\"]", "")).expect("valid"),
+                FitMode::Walls,
+            )
+            .expect("the same drawer builds unheld");
+            assert_eq!(loose.clamped, 0);
+            let grew = parts_bounds(&inflate_parts(
+                &loose.result.placements[0].parts,
+                -loose.claim_margin,
+            ));
+            let loose_axis = match loose.result.placements[0].rotation {
+                Rotation::Deg90 | Rotation::Deg270 => grew.depth,
+                Rotation::Deg0 | Rotation::Deg180 => grew.width,
+            };
+            assert!(
+                loose_axis > 45.0 + 1.0,
+                "without the limit the same compartment grows to {loose_axis} mm, so the test can see \
+                 the difference"
+            );
+        }
     }
 
-    /// The names the viewer is handed are the exporter's own, slotted by bin and
-    /// piece -- so a label and the file it names cannot come from two different
-    /// rules, and the two partitions of a bin cannot drift apart without the
-    /// gather panicking.
-    #[test]
-    fn the_viewer_is_handed_the_names_the_export_writes() {
-        let spec = input::parse(LONG).expect("the fixture is a valid run");
-        let run = fit(spec, FitMode::Walls).expect("a seven-cell drawer builds");
-        assert!(
-            !run.split_lines.is_empty(),
-            "the fixture is a bin the bed makes us cut"
-        );
+    both_kernels! {
+        /// The names the viewer is handed are the exporter's own, slotted by bin and
+        /// piece -- so a label and the file it names cannot come from two different
+        /// rules, and the two partitions of a bin cannot drift apart without the
+        /// gather panicking.
+        fn the_viewer_is_handed_the_names_the_export_writes<K>() {
+            let spec = input::parse(LONG).expect("the fixture is a valid run");
+            let run = fit::<K>(spec, FitMode::Walls).expect("a seven-cell drawer builds");
+            assert!(
+                !run.split_lines.is_empty(),
+                "the fixture is a bin the bed makes us cut"
+            );
 
-        let (bins, plate) = piece_files(&run);
-        assert_eq!(
-            bins.len(),
-            run.params.bins.len(),
-            "one list per bin, indexed by bin"
-        );
-        assert_eq!(
-            bins.iter().flatten().cloned().collect::<Vec<String>>(),
-            run.pieces
-                .iter()
-                .map(|p| p.name.clone())
-                .collect::<Vec<String>>(),
-            "every piece the export writes, in the order it writes them"
-        );
-        assert_eq!(
-            plate,
-            run.baseplate
-                .iter()
-                .map(|p| p.name.clone())
-                .collect::<Vec<String>>()
-        );
-        assert!(
-            bins.iter().flatten().all(|f| f.ends_with(".stl")),
-            "a piece is named by the file it would be written as"
-        );
+            let (bins, plate) = piece_files(&run);
+            assert_eq!(
+                bins.len(),
+                run.params.bins.len(),
+                "one list per bin, indexed by bin"
+            );
+            assert_eq!(
+                bins.iter().flatten().cloned().collect::<Vec<String>>(),
+                run.pieces
+                    .iter()
+                    .map(|p| p.name.clone())
+                    .collect::<Vec<String>>(),
+                "every piece the export writes, in the order it writes them"
+            );
+            assert_eq!(
+                plate,
+                run.baseplate
+                    .iter()
+                    .map(|p| p.name.clone())
+                    .collect::<Vec<String>>()
+            );
+            assert!(
+                bins.iter().flatten().all(|f| f.ends_with(".stl")),
+                "a piece is named by the file it would be written as"
+            );
+        }
     }
 
     /// Every cell of every bin, so two bins can be asked whether they stand in
     /// the same place.
-    fn all_bin_cells(run: &Run) -> Vec<GridCell> {
+    fn all_bin_cells<K: MeshKernel>(run: &Run<K>) -> Vec<GridCell> {
         run.bins.iter().flat_map(|b| b.cells.clone()).collect()
     }
 
-    /// In `bins` mode a bin is an object: one `LogicalBin` per object, holding
-    /// that object's whole quantity as its own compartments, and no two of them
-    /// standing in the same cell of the drawer.
-    #[test]
-    fn gives_every_object_its_own_bin() {
-        let spec = input::parse(TWO).expect("the fixture is a valid run");
-        let grid = drawer_grid(200.0, 200.0, MAX_GRID, gridfinity::GRID_PITCH);
-        let run = fit(spec, FitMode::Bins).expect("two objects in a four-cell drawer build");
+    both_kernels! {
+        /// In `bins` mode a bin is an object: one `LogicalBin` per object, holding
+        /// that object's whole quantity as its own compartments, and no two of them
+        /// standing in the same cell of the drawer.
+        fn gives_every_object_its_own_bin<K>() {
+            let spec = input::parse(TWO).expect("the fixture is a valid run");
+            let grid = drawer_grid(200.0, 200.0, MAX_GRID, gridfinity::GRID_PITCH);
+            let run = fit::<K>(spec, FitMode::Bins).expect("two objects in a four-cell drawer build");
 
-        assert_eq!(
-            run.bins
-                .iter()
-                .map(FittedBin::name)
-                .collect::<Vec<String>>(),
-            vec!["block".to_string(), "rod".to_string()],
-            "one bin per object, in the order the file states them"
-        );
-        assert_eq!(run.params.bins.len(), run.bins.len());
-        assert_eq!(
-            run.bins.iter().map(|b| b.instances).sum::<usize>(),
-            run.result.placements.len(),
-            "every instance is a compartment of some bin"
-        );
-        assert_eq!(run.result.placements.len(), 3);
-        assert_eq!(
-            run.pockets.len(),
-            3,
-            "each of these objects is a single box, so it is a single pocket"
-        );
-        assert!(
-            run.params.inner_walls.is_empty(),
-            "a stated cavity needs no divider, but the run carries {}",
-            run.params.inner_walls.len()
-        );
-        for (bin, logical) in run.bins.iter().zip(&run.params.bins) {
-            assert_eq!(bin.cells, logical.cells);
-            assert_eq!(logical.pockets.len(), bin.instances);
-        }
-
-        for b in object_boxes(&run) {
-            let cell = GridCell {
-                x: ((b.min.x + b.max.x) / 2.0 / gridfinity::GRID_PITCH).floor() as i32,
-                y: ((b.min.y + b.max.y) / 2.0 / gridfinity::GRID_PITCH).floor() as i32,
-            };
-            assert!(
-                run.bins[b.bin].cells.contains(&cell),
-                "{}'s box is drawn against bin {}, which does not stand in {cell:?}",
-                b.name,
-                b.bin
+            assert_eq!(
+                run.bins
+                    .iter()
+                    .map(FittedBin::name)
+                    .collect::<Vec<String>>(),
+                vec!["block".to_string(), "rod".to_string()],
+                "one bin per object, in the order the file states them"
             );
-        }
-
-        let cells = all_bin_cells(&run);
-        let mut distinct = cells.clone();
-        distinct.sort_unstable_by_key(|c| (c.x, c.y));
-        distinct.dedup();
-        assert_eq!(
-            distinct.len(),
-            cells.len(),
-            "two bins stand in the same cell"
-        );
-        for cell in &cells {
-            assert!(
-                cell.x >= 0
-                    && cell.y >= 0
-                    && (cell.x as u32) < grid.cols
-                    && (cell.y as u32) < grid.rows,
-                "{cell:?} is outside the {} x {} cell drawer",
-                grid.cols,
-                grid.rows
+            assert_eq!(run.params.bins.len(), run.bins.len());
+            assert_eq!(
+                run.bins.iter().map(|b| b.instances).sum::<usize>(),
+                run.result.placements.len(),
+                "every instance is a compartment of some bin"
+            );
+            assert_eq!(run.result.placements.len(), 3);
+            assert_eq!(
+                run.pockets.len(),
+                3,
+                "each of these objects is a single box, so it is a single pocket"
             );
             assert!(
-                run.cells.contains(cell),
-                "{cell:?} has no baseplate under it"
+                run.params.inner_walls.is_empty(),
+                "a stated cavity needs no divider, but the run carries {}",
+                run.params.inner_walls.len()
             );
+            for (bin, logical) in run.bins.iter().zip(&run.params.bins) {
+                assert_eq!(bin.cells, logical.cells);
+                assert_eq!(logical.pockets.len(), bin.instances);
+            }
+
+            for b in object_boxes(&run) {
+                let cell = GridCell {
+                    x: ((b.min.x + b.max.x) / 2.0 / gridfinity::GRID_PITCH).floor() as i32,
+                    y: ((b.min.y + b.max.y) / 2.0 / gridfinity::GRID_PITCH).floor() as i32,
+                };
+                assert!(
+                    run.bins[b.bin].cells.contains(&cell),
+                    "{}'s box is drawn against bin {}, which does not stand in {cell:?}",
+                    b.name,
+                    b.bin
+                );
+            }
+
+            let cells = all_bin_cells::<K>(&run);
+            let mut distinct = cells.clone();
+            distinct.sort_unstable_by_key(|c| (c.x, c.y));
+            distinct.dedup();
+            assert_eq!(
+                distinct.len(),
+                cells.len(),
+                "two bins stand in the same cell"
+            );
+            for cell in &cells {
+                assert!(
+                    cell.x >= 0
+                        && cell.y >= 0
+                        && (cell.x as u32) < grid.cols
+                        && (cell.y as u32) < grid.rows,
+                    "{cell:?} is outside the {} x {} cell drawer",
+                    grid.cols,
+                    grid.rows
+                );
+                assert!(
+                    run.cells.contains(cell),
+                    "{cell:?} has no baseplate under it"
+                );
+            }
         }
     }
 
-    /// The bin follows the object rather than the rectangle around it: a cell no
-    /// compartment comes within a wall of is not part of the bin.
-    #[test]
-    fn an_l_shaped_object_gets_an_l_shaped_bin() {
-        let spec = input::parse(ELL).expect("the fixture is a valid run");
-        let run = fit(spec, FitMode::Bins).expect("an L-shaped bin builds");
+    both_kernels! {
+        /// The bin follows the object rather than the rectangle around it: a cell no
+        /// compartment comes within a wall of is not part of the bin.
+        fn an_l_shaped_object_gets_an_l_shaped_bin<K>() {
+            let spec = input::parse(ELL).expect("the fixture is a valid run");
+            let run = fit::<K>(spec, FitMode::Bins).expect("an L-shaped bin builds");
 
-        assert_eq!(run.bins.len(), 1);
-        let cells = &run.bins[0].cells;
-        let footprint = GridFootprint::from_cells(cells).expect("the bin has cells");
-        assert_eq!(
-            (footprint.width_cells, footprint.depth_cells),
-            (3, 3),
-            "the object needs three cells each way"
-        );
-        assert_eq!(
-            cells.len(),
-            8,
-            "the corner the L does not reach is not part of the bin: {cells:?}"
-        );
-        assert_eq!(
-            compartments(cells, &Default::default()).len(),
-            1,
-            "the trimmed bin is still one edge-connected shape"
-        );
-        for (piece, sound) in run.all_pieces().iter().zip(&run.soundness) {
-            assert_eq!(sound.shells, 1, "{} is one shell", piece.name);
-            assert_positive_shells(piece.solid, piece.name);
+            assert_eq!(run.bins.len(), 1);
+            let cells = &run.bins[0].cells;
+            let footprint = GridFootprint::from_cells(cells).expect("the bin has cells");
+            assert_eq!(
+                (footprint.width_cells, footprint.depth_cells),
+                (3, 3),
+                "the object needs three cells each way"
+            );
+            assert_eq!(
+                cells.len(),
+                8,
+                "the corner the L does not reach is not part of the bin: {cells:?}"
+            );
+            assert_eq!(
+                compartments(cells, &Default::default()).len(),
+                1,
+                "the trimmed bin is still one edge-connected shape"
+            );
+            for (piece, sound) in run.all_pieces().iter().zip(&run.soundness) {
+                assert_eq!(sound.shells, 1, "{} is one shell", piece.name);
+                assert_positive_shells::<K>(piece.solid, piece.name);
+            }
         }
     }
 
@@ -2986,58 +2805,32 @@ max_size = [45, \"\"]
     /// every object's footprint lies inside a compartment floor the model
     /// actually built, read off the finished B-rep rather than re-derived from
     /// the margin the packer used.
-    #[cfg(not(feature = "occt"))]
-    #[test]
-    fn every_packed_object_fits_the_compartment_floor_of_its_own_bin() {
-        let spec = input::parse(SMALL).expect("the fixture is a valid run");
-        let run = fit(spec, FitMode::Bins).expect("a bin of four blocks builds");
-        assert_eq!(run.bins.len(), 1);
-        assert_eq!(
-            run.pieces.len(),
-            1,
-            "a two-cell-square bin needs no splitting"
-        );
 
-        let floors = compartment_floors(&run.pieces[0].solid);
-        assert_eq!(
-            floors.len(),
-            run.result.placements.len(),
-            "a compartment floor is a packed object's pocket and nothing else"
-        );
-        for b in object_boxes(&run) {
-            for corner in [Vec2::new(b.min.x, b.min.y), Vec2::new(b.max.x, b.max.y)] {
-                assert!(
-                    floors.iter().any(|f| point_in_polygon(f, corner)),
-                    "the object corner {corner} stands on no compartment floor of its own bin"
-                );
-            }
+    both_kernels! {
+        /// A drawer whose objects each fit a bin of their own is built as those
+        /// bins: `auto` reaches for the discrete bins first -- grouped where
+        /// grouping pays, which for these two it does not -- and the drawer-wide
+        /// body is what it falls back to rather than what it prefers.
+        fn auto_gives_every_object_its_own_bin_when_the_drawer_holds_them<K>() {
+            let spec = input::parse(TWO).expect("the fixture is a valid run");
+            let run = fit::<K>(spec, FitMode::Auto).expect("two objects in a four-cell drawer build");
+
+            assert_eq!(run.built, Built::Hybrid);
+            assert!(
+                run.fell_back.is_none(),
+                "nothing was refused, so there is nothing to report having fallen back from: {:?}",
+                run.fell_back
+            );
+            assert_eq!(
+                run.bins
+                    .iter()
+                    .map(FittedBin::name)
+                    .collect::<Vec<String>>(),
+                vec!["block".to_string(), "rod".to_string()],
+                "the same bins --mode bins gives: neither fits in the other's cells"
+            );
+            assert_eq!(run.result.placements.len(), 3);
         }
-    }
-
-    /// A drawer whose objects each fit a bin of their own is built as those
-    /// bins: `auto` reaches for the discrete bins first -- grouped where
-    /// grouping pays, which for these two it does not -- and the drawer-wide
-    /// body is what it falls back to rather than what it prefers.
-    #[test]
-    fn auto_gives_every_object_its_own_bin_when_the_drawer_holds_them() {
-        let spec = input::parse(TWO).expect("the fixture is a valid run");
-        let run = fit(spec, FitMode::Auto).expect("two objects in a four-cell drawer build");
-
-        assert_eq!(run.built, Built::Hybrid);
-        assert!(
-            run.fell_back.is_none(),
-            "nothing was refused, so there is nothing to report having fallen back from: {:?}",
-            run.fell_back
-        );
-        assert_eq!(
-            run.bins
-                .iter()
-                .map(FittedBin::name)
-                .collect::<Vec<String>>(),
-            vec!["block".to_string(), "rod".to_string()],
-            "the same bins --mode bins gives: neither fits in the other's cells"
-        );
-        assert_eq!(run.result.placements.len(), 3);
     }
 
     /// Four small objects in a four-cell drawer, each claiming 19.16 mm square:
@@ -3067,71 +2860,73 @@ name = \"o-rings\"
 size = [12, 12]
 ";
 
-    /// The hybrid fit end to end: the objects that share a cell share a bin, and
-    /// the bin the model builds really is hollowed to a compartment each.
-    #[test]
-    fn hybrid_puts_small_objects_that_share_a_cell_in_one_bin() {
-        let spec = input::parse(SMALL_FOUR).expect("the fixture is a valid run");
-        let apart = fit(spec, FitMode::Bins).expect("four small objects fit four bins");
-        assert_eq!(apart.bins.len(), 4, "one bin per object is four bins");
+    both_kernels! {
+        /// The hybrid fit end to end: the objects that share a cell share a bin, and
+        /// the bin the model builds really is hollowed to a compartment each.
+        fn hybrid_puts_small_objects_that_share_a_cell_in_one_bin<K>() {
+            let spec = input::parse(SMALL_FOUR).expect("the fixture is a valid run");
+            let apart = fit::<K>(spec, FitMode::Bins).expect("four small objects fit four bins");
+            assert_eq!(apart.bins.len(), 4, "one bin per object is four bins");
 
-        let spec = input::parse(SMALL_FOUR).expect("the fixture is a valid run");
-        let run = fit(spec, FitMode::Hybrid).expect("and one bin between them");
+            let spec = input::parse(SMALL_FOUR).expect("the fixture is a valid run");
+            let run = fit::<K>(spec, FitMode::Hybrid).expect("and one bin between them");
 
-        assert_eq!(run.built, Built::Hybrid);
-        assert_eq!(run.bins.len(), 1, "all four objects share a bin");
-        assert_eq!(run.bins[0].cells.len(), 1, "which stands on a single cell");
-        assert_eq!(run.bins[0].instances, 4);
-        assert_eq!(
-            run.bins[0].name(),
-            "grub screws + nuts + o-rings + washers",
-            "a bin is named by everything in it"
-        );
-        assert_eq!(run.result.placements.len(), 4, "every instance is placed");
-        assert_eq!(
-            run.pockets.len(),
-            4,
-            "each object is one box, so the shared bin is hollowed four times"
-        );
-        assert!(
-            run.grouping.is_some(),
-            "a hybrid fit reports how it grouped; nothing else does"
-        );
-        assert!(
-            run.bins.iter().map(|b| b.cells.len()).sum::<usize>()
-                < apart.bins.iter().map(|b| b.cells.len()).sum::<usize>(),
-            "grouping is worth doing here, or the fixture is not the case it claims to be"
-        );
-        for (piece, sound) in run.all_pieces().iter().zip(&run.soundness) {
-            assert_eq!(sound.shells, 1, "{} is one shell", piece.name);
+            assert_eq!(run.built, Built::Hybrid);
+            assert_eq!(run.bins.len(), 1, "all four objects share a bin");
+            assert_eq!(run.bins[0].cells.len(), 1, "which stands on a single cell");
+            assert_eq!(run.bins[0].instances, 4);
+            assert_eq!(
+                run.bins[0].name(),
+                "grub screws + nuts + o-rings + washers",
+                "a bin is named by everything in it"
+            );
+            assert_eq!(run.result.placements.len(), 4, "every instance is placed");
+            assert_eq!(
+                run.pockets.len(),
+                4,
+                "each object is one box, so the shared bin is hollowed four times"
+            );
+            assert!(
+                run.grouping.is_some(),
+                "a hybrid fit reports how it grouped; nothing else does"
+            );
+            assert!(
+                run.bins.iter().map(|b| b.cells.len()).sum::<usize>()
+                    < apart.bins.iter().map(|b| b.cells.len()).sum::<usize>(),
+                "grouping is worth doing here, or the fixture is not the case it claims to be"
+            );
+            for (piece, sound) in run.all_pieces().iter().zip(&run.soundness) {
+                assert_eq!(sound.shells, 1, "{} is one shell", piece.name);
+            }
         }
     }
 
-    /// And the other half: where sharing recovers no cell the objects keep their
-    /// own bins, so `hybrid` is a decision and not a habit.
-    #[test]
-    fn hybrid_leaves_objects_apart_where_sharing_recovers_nothing() {
-        let spec = input::parse(TWO).expect("the fixture is a valid run");
-        let apart = fit(spec, FitMode::Bins).expect("two objects, two bins");
-        let spec = input::parse(TWO).expect("the fixture is a valid run");
-        let run = fit(spec, FitMode::Hybrid).expect("two objects, still two bins");
+    both_kernels! {
+        /// And the other half: where sharing recovers no cell the objects keep their
+        /// own bins, so `hybrid` is a decision and not a habit.
+        fn hybrid_leaves_objects_apart_where_sharing_recovers_nothing<K>() {
+            let spec = input::parse(TWO).expect("the fixture is a valid run");
+            let apart = fit::<K>(spec, FitMode::Bins).expect("two objects, two bins");
+            let spec = input::parse(TWO).expect("the fixture is a valid run");
+            let run = fit::<K>(spec, FitMode::Hybrid).expect("two objects, still two bins");
 
-        assert_eq!(
-            run.bins
-                .iter()
-                .map(FittedBin::name)
-                .collect::<Vec<String>>(),
-            apart
-                .bins
-                .iter()
-                .map(FittedBin::name)
-                .collect::<Vec<String>>()
-        );
-        assert_eq!(
-            run.bins.iter().map(|b| b.cells.len()).sum::<usize>(),
-            apart.bins.iter().map(|b| b.cells.len()).sum::<usize>(),
-            "and it costs the drawer nothing to have asked"
-        );
+            assert_eq!(
+                run.bins
+                    .iter()
+                    .map(FittedBin::name)
+                    .collect::<Vec<String>>(),
+                apart
+                    .bins
+                    .iter()
+                    .map(FittedBin::name)
+                    .collect::<Vec<String>>()
+            );
+            assert_eq!(
+                run.bins.iter().map(|b| b.cells.len()).sum::<usize>(),
+                apart.bins.iter().map(|b| b.cells.len()).sum::<usize>(),
+                "and it costs the drawer nothing to have asked"
+            );
+        }
     }
 
     /// Four objects across three cells: a discrete bin is a whole number of
@@ -3167,93 +2962,95 @@ name = \"drift\"
 size = [22, 30]
 ";
 
-    /// The whole point of `auto`: the one large body is built only where the
-    /// small ones cannot be, and the run says which it built and why.
-    ///
-    /// Both halves of that are asserted directly on the same fixture rather than
-    /// inferred from the automatic run, because the test is worth nothing unless
-    /// `bins` really is refused here and `walls` really is not.
-    #[test]
-    fn auto_builds_one_drawer_wide_bin_only_when_the_bins_do_not_fit() {
-        let spec = input::parse(ROUNDS_UP).expect("the fixture is a valid run");
-        let refusal = fit(spec, FitMode::Hybrid)
-            .err()
-            .expect("four one-cell bins do not stand in three cells, grouped or not");
-        let spec = input::parse(ROUNDS_UP).expect("the fixture is a valid run");
-        assert!(
-            fit(spec, FitMode::Bins).is_err(),
-            "nor do they as a bin each -- no two of these claims share a cell, so grouping              has nothing to recover here"
-        );
+    both_kernels! {
+        /// The whole point of `auto`: the one large body is built only where the
+        /// small ones cannot be, and the run says which it built and why.
+        ///
+        /// Both halves of that are asserted directly on the same fixture rather than
+        /// inferred from the automatic run, because the test is worth nothing unless
+        /// `bins` really is refused here and `walls` really is not.
+        fn auto_builds_one_drawer_wide_bin_only_when_the_bins_do_not_fit<K>() {
+            let spec = input::parse(ROUNDS_UP).expect("the fixture is a valid run");
+            let refusal = fit::<K>(spec, FitMode::Hybrid)
+                .err()
+                .expect("four one-cell bins do not stand in three cells, grouped or not");
+            let spec = input::parse(ROUNDS_UP).expect("the fixture is a valid run");
+            assert!(
+                fit::<K>(spec, FitMode::Bins).is_err(),
+                "nor do they as a bin each -- no two of these claims share a cell, so grouping              has nothing to recover here"
+            );
 
-        let spec = input::parse(ROUNDS_UP).expect("the fixture is a valid run");
-        let walls = fit(spec, FitMode::Walls).expect("four claims stand side by side in one bin");
-        assert_eq!(walls.result.placements.len(), 4);
+            let spec = input::parse(ROUNDS_UP).expect("the fixture is a valid run");
+            let walls = fit::<K>(spec, FitMode::Walls).expect("four claims stand side by side in one bin");
+            assert_eq!(walls.result.placements.len(), 4);
 
-        let spec = input::parse(ROUNDS_UP).expect("the fixture is a valid run");
-        let run = fit(spec, FitMode::Auto).expect("the drawer is fitted as one bin");
-        assert_eq!(run.built, Built::Walls);
-        assert_eq!(
-            run.fell_back.as_deref(),
-            Some(refusal.as_str()),
-            "the run reports the refusal it fell back from, not a message of its own"
-        );
-        assert_eq!(
-            run.result.placements.len(),
-            4,
-            "every object is placed, or the fallback fitted nothing"
-        );
-        assert_eq!(
-            run.params.bins.len(),
-            1,
-            "the fallback is the one drawer-wide bin"
-        );
-        assert!(run.bins.is_empty(), "which is not a bin per object");
+            let spec = input::parse(ROUNDS_UP).expect("the fixture is a valid run");
+            let run = fit::<K>(spec, FitMode::Auto).expect("the drawer is fitted as one bin");
+            assert_eq!(run.built, Built::Walls);
+            assert_eq!(
+                run.fell_back.as_deref(),
+                Some(refusal.as_str()),
+                "the run reports the refusal it fell back from, not a message of its own"
+            );
+            assert_eq!(
+                run.result.placements.len(),
+                4,
+                "every object is placed, or the fallback fitted nothing"
+            );
+            assert_eq!(
+                run.params.bins.len(),
+                1,
+                "the fallback is the one drawer-wide bin"
+            );
+            assert!(run.bins.is_empty(), "which is not a bin per object");
+        }
     }
 
-    /// A run that cannot hold what it was given has not fitted the drawer, so it
-    /// fails outright rather than building geometry missing compartments.
-    #[test]
-    fn refuses_a_run_whose_objects_do_not_all_fit() {
-        let text = "[drawer]
-width = 84
-depth = 84
+    both_kernels! {
+        /// A run that cannot hold what it was given has not fitted the drawer, so it
+        /// fails outright rather than building geometry missing compartments.
+        fn refuses_a_run_whose_objects_do_not_all_fit<K>() {
+            let text = "[drawer]
+    width = 84
+    depth = 84
 
-[settings]
-effort = \"quick\"
+    [settings]
+    effort = \"quick\"
 
-[[objects]]
-name = \"crowbar\"
-size = [200, 30]
-";
-        let spec = input::parse(text).expect("the fixture is a valid run");
-        let Err(err) = fit(spec, FitMode::Walls) else {
-            panic!("a 200 mm object does not fit an 84 mm drawer");
-        };
-        assert!(
-            err.contains("crowbar") && err.contains("0 of 1 placed"),
-            "{err}"
-        );
+    [[objects]]
+    name = \"crowbar\"
+    size = [200, 30]
+    ";
+            let spec = input::parse(text).expect("the fixture is a valid run");
+            let Err(err) = fit::<K>(spec, FitMode::Walls) else {
+                panic!("a 200 mm object does not fit an 84 mm drawer");
+            };
+            assert!(
+                err.contains("crowbar") && err.contains("0 of 1 placed"),
+                "{err}"
+            );
 
-        let spec = input::parse(text).expect("the fixture is a valid run");
-        let Err(err) = fit(spec, FitMode::Bins) else {
-            panic!("nor does it fit a bin the drawer holds");
-        };
-        assert!(err.contains("crowbar"), "{err}");
+            let spec = input::parse(text).expect("the fixture is a valid run");
+            let Err(err) = fit::<K>(spec, FitMode::Bins) else {
+                panic!("nor does it fit a bin the drawer holds");
+            };
+            assert!(err.contains("crowbar"), "{err}");
 
-        let spec = input::parse(text).expect("the fixture is a valid run");
-        let Err(err) = fit(spec, FitMode::Hybrid) else {
-            panic!("nor does grouping help an object that fits no bin at all");
-        };
-        assert!(err.contains("crowbar"), "{err}");
+            let spec = input::parse(text).expect("the fixture is a valid run");
+            let Err(err) = fit::<K>(spec, FitMode::Hybrid) else {
+                panic!("nor does grouping help an object that fits no bin at all");
+            };
+            assert!(err.contains("crowbar"), "{err}");
 
-        let spec = input::parse(text).expect("the fixture is a valid run");
-        let Err(err) = fit(spec, FitMode::Auto) else {
-            panic!("neither plan holds a 200 mm object, so there is nothing to fall back to");
-        };
-        assert!(
-            err.contains("crowbar") && err.contains("0 of 1 placed"),
-            "an automatic run refuses with the drawer's own shortfall, not one bin's: {err}"
-        );
+            let spec = input::parse(text).expect("the fixture is a valid run");
+            let Err(err) = fit::<K>(spec, FitMode::Auto) else {
+                panic!("neither plan holds a 200 mm object, so there is nothing to fall back to");
+            };
+            assert!(
+                err.contains("crowbar") && err.contains("0 of 1 placed"),
+                "an automatic run refuses with the drawer's own shortfall, not one bin's: {err}"
+            );
+        }
     }
 
     #[test]

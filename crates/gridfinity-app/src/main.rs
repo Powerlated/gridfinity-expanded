@@ -43,17 +43,21 @@ use editor::Editor;
 use explode::Explosion;
 use glam::Vec3;
 use gridfinity_model::gridfinity::{self, LogicalBin, Mode, Params};
+use gridfinity_model::kernel::FeatureKernel;
 use gridfinity_model::layout::{GridCell, SplitLine, partition_cells};
 use gridfinity_model::printers::{DEFAULT_PRINTER, PrinterProfile};
-#[cfg(not(feature = "occt"))]
-use gridfinity_model_backends::build_subbin_analytic as build_subbin;
+use gridfinity_model_backends::{AnalyticFeatures, MeshKernel, OcctFeatures, both_kernels};
 use gridfinity_sketch::math::Vec3 as KernelVec3;
 use std::sync::{Arc, Mutex};
 use viewport::{Camera, CameraExt, Gpu, Quality, Renderer};
 
-const PREVIEW_RES: usize = 5;
-#[cfg(not(feature = "occt"))]
-const EXPORT_RES: usize = 48;
+/// The linear mesh deflection the viewport is drawn at, in millimetres: coarse
+/// enough to rebuild on every parameter nudge.
+const PREVIEW_DEFLECTION: f64 = 0.16;
+
+/// The linear mesh deflection an exported STL is written at, in millimetres --
+/// eight times finer than the preview, because a file is meshed once.
+const EXPORT_DEFLECTION: f64 = 0.02;
 
 pub const MESH_STRIDE: usize = gridfinity_render::VERTEX_STRIDE;
 pub const BAD_FLAG_OFFSET: usize = MESH_STRIDE - 1;
@@ -86,20 +90,47 @@ struct BinError {
     msg: String,
 }
 
-#[cfg(feature = "occt")]
-fn shaded_occt(shape: &gridfinity_occt::Shape, rgb: u32, bad: bool) -> Result<Vec<f32>, String> {
-    let mesh = shape
-        .tessellate(0.16)
-        .map_err(|e| format!("OCCT could not tessellate the preview: {e}"))?;
+/// One body as preview vertices in `rgb`, meshed by whichever kernel built it.
+fn shaded<K: MeshKernel>(shape: &K::Shape, rgb: u32, bad: bool) -> Result<Vec<f32>, String> {
+    let buffer = K::render_buffer(shape, PREVIEW_DEFLECTION).map_err(|e| {
+        format!(
+            "the {} kernel could not tessellate the preview: {e}",
+            K::NAME
+        )
+    })?;
     let mut out = Vec::new();
     gridfinity_render::append_smooth_shaded(
         &mut out,
-        &mesh.render_buffer(),
+        &buffer,
         Vec3::ZERO,
         gridfinity_render::color_of(rgb),
         bad,
     );
     Ok(out)
+}
+
+/// A rectangle `dx` by `dy` with its low corner at the origin, as the model's
+/// own profile vocabulary states one.
+///
+/// `gridfinity-occt` has a `box_solid` primitive and `gridfinity-brep` has not,
+/// so an object box is built the way every other body is: a profile through
+/// [`FeatureKernel::prism`], which both kernels answer.
+fn box_profile(dx: f64, dy: f64) -> gridfinity_model::kernel::Profile {
+    use gridfinity_sketch::math::Vec2;
+    let corners = [
+        Vec2::new(0.0, 0.0),
+        Vec2::new(dx, 0.0),
+        Vec2::new(dx, dy),
+        Vec2::new(0.0, dy),
+    ];
+    vec![
+        (0..4)
+            .map(|i| gridfinity_sketch::sketch::Seg::Line {
+                a: corners[i],
+                b: corners[(i + 1) % 4],
+            })
+            .collect(),
+    ]
 }
 
 fn vert_bounds(verts: &[f32]) -> (Vec3, Vec3) {
@@ -141,28 +172,6 @@ fn explode(explosion: Explosion, gaps: bool) -> Explosion {
     }
 }
 
-/// One bin's preview vertices, given the whole solid the kernel built for it:
-/// that solid tessellated when the bin is not split, and otherwise its carved
-/// pieces, each displaced by its band's `Explosion::shift` so every cut the
-/// printer will make opens by one gap.
-///
-/// The pieces are the same ones the export writes -- the bin's own split lines,
-/// carved out of the one solid -- so what the window shows apart is what the
-/// files hold separately, and a carve the kernel refuses here is the error it
-/// would be there.
-
-/// The whole baseplate's preview vertices, given the one solid the kernel built
-/// for it: that solid tessellated when the plate is not split, and otherwise its
-/// carved pieces, each displaced by its band's `Explosion::shift`.
-///
-/// The plate is cut on **its own** lines -- the union of every bin's
-/// `split_lines`, which `optimize` staggers off the bin's -- so it explodes
-/// along bands of its own and a plate piece visibly laps a seam of the bin
-/// above it. That is the interlock made visible: neither body can be lifted out
-/// without the pieces of the other that span its seams. Carving is
-/// `carve_baseplate_to_cells`, the same call the export makes, so what the
-/// window shows apart is what the files hold separately.
-
 /// The packed objects as solid boxes in the drawer's own millimetre coordinates,
 /// each cut on the split lines of the bin it stands in and each part displaced
 /// with the piece it lies in, so an object crosses a cut exactly the way the
@@ -173,13 +182,18 @@ fn explode(explosion: Explosion, gaps: bool) -> Explosion {
 /// compartment is only M mm deep` warning made visible. The box stands its full
 /// height either way: clipping it to the cavity would hide the thing worth
 /// seeing.
-fn object_box_vertices(boxes: &[optimize::ObjectBox], params: &Params, gaps: bool) -> Vec<f32> {
+fn object_box_vertices<K: MeshKernel>(
+    boxes: &[optimize::ObjectBox],
+    params: &Params,
+    gaps: bool,
+) -> (Vec<f32>, Vec<BinError>) {
     let explosions: Vec<Explosion> = params
         .bins
         .iter()
         .map(|bin| explode(Explosion::of(bin, params.pitch), gaps))
         .collect();
     let mut out = Vec::new();
+    let mut errors = Vec::new();
     for b in boxes {
         assert!(
             b.max.z > b.min.z,
@@ -192,21 +206,23 @@ fn object_box_vertices(boxes: &[optimize::ObjectBox], params: &Params, gaps: boo
             let Some((min, max)) = explosion.clip(part.col, part.row, b.min, b.max) else {
                 continue;
             };
-            #[cfg(feature = "occt")]
-            let mut verts = {
-                let solid =
-                    gridfinity_occt::Shape::box_solid(max.x - min.x, max.y - min.y, max.z - min.z)
-                        .expect("a positive object box builds");
-                shaded_occt(&solid, OBJECT_WHITE, !b.fits).expect("an OCCT object box tessellates")
+            let profile = box_profile(max.x - min.x, max.y - min.y);
+            let built = catch(|| K::prism(&profile, 0.0, max.z - min.z))
+                .and_then(|solid| shaded::<K>(&solid, OBJECT_WHITE, !b.fits));
+            let mut verts = match built {
+                Ok(verts) => verts,
+                Err(msg) => {
+                    errors.push(BinError { bin: b.bin, msg });
+                    continue;
+                }
             };
-            #[cfg(feature = "occt")]
             let shift = explosion.shift(part.col, part.row)
                 + Vec3::new(min.x as f32, min.y as f32, min.z as f32);
             displace(&mut verts, shift);
             out.extend(verts);
         }
     }
-    out
+    (out, errors)
 }
 
 /// The centre of a set of cells in millimetres, on the x-y plane: where the
@@ -316,7 +332,7 @@ fn body_labels(
 /// the body the file holds. An insert is never cut, so it moves whole: it takes
 /// the shift of the band its own centre falls in, which is the band of the piece
 /// it would be lifted out with.
-fn subbin_vertices(
+fn subbin_vertices<K: MeshKernel>(
     subbins: &[optimize::PlacedSubbin],
     params: &Params,
     gaps: bool,
@@ -324,32 +340,16 @@ fn subbin_vertices(
     let mut out = Vec::new();
     let mut errors = Vec::new();
     for insert in subbins {
-        #[cfg(not(feature = "occt"))]
-        match catch(|| build_subbin(&insert.spec)) {
-            Ok(solid) => {
-                let mut verts = shaded(&tessellate(&solid, PREVIEW_RES), SUBBIN_AMBER, false);
+        let built = catch(|| {
+            gridfinity_model::subbin::build_subbin_features::<K>(&insert.spec)
+                .map_err(|e| e.to_string())
+        })
+        .and_then(|shape| shaded::<K>(&shape, SUBBIN_AMBER, false));
+        match built {
+            Ok(mut verts) => {
                 displace(&mut verts, subbin_shift(insert, params, gaps));
                 out.extend(verts);
             }
-            Err(msg) => errors.push(BinError {
-                bin: insert.bin,
-                msg,
-            }),
-        }
-        #[cfg(feature = "occt")]
-        match catch(|| {
-            gridfinity_model_backends::build_subbin_occt(&insert.spec).map_err(|e| e.to_string())
-        }) {
-            Ok(shape) => match shaded_occt(&shape, SUBBIN_AMBER, false) {
-                Ok(mut verts) => {
-                    displace(&mut verts, subbin_shift(insert, params, gaps));
-                    out.extend(verts);
-                }
-                Err(msg) => errors.push(BinError {
-                    bin: insert.bin,
-                    msg,
-                }),
-            },
             Err(msg) => errors.push(BinError {
                 bin: insert.bin,
                 msg,
@@ -530,13 +530,51 @@ pub(crate) fn catch<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, Strin
     }
 }
 
+/// The whole body's volume, for the config report.
+fn body_volume<K: FeatureKernel>(p: &Params) -> Result<f64, String> {
+    catch(|| gridfinity::try_build_features::<K>(p).map_err(|e| e.to_string()))
+        .and_then(|shape| K::volume(&shape))
+}
+
+/// The whole body as a binary STL, with its triangle count.
+fn body_stl<K: MeshKernel>(p: &Params) -> Result<(Vec<u8>, usize), String> {
+    catch(|| gridfinity::try_build_features::<K>(p).map_err(|e| e.to_string()))
+        .and_then(|shape| K::stl_binary(&shape, EXPORT_DEFLECTION))
+}
+
+/// Every printable piece as a named binary STL.
+///
+/// All of them are meshed before any is returned, so a piece the kernel refuses
+/// leaves the caller with nothing to write rather than half a set of parts.
+fn piece_stls<K: MeshKernel>(p: &Params) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let pieces =
+        catch(|| gridfinity::try_build_pieces_features::<K>(p).map_err(|error| error.to_string()))?;
+    pieces
+        .iter()
+        .map(|piece| {
+            let (bytes, _) = K::stl_binary(&piece.solid, EXPORT_DEFLECTION)
+                .map_err(|e| format!("{}: {e}", piece.name))?;
+            Ok((piece.name.clone(), bytes))
+        })
+        .collect()
+}
+
 /// Every bin of `p` as preview vertices, with the split bodies standing apart
 /// when `gaps` and abutting as printed when not -- the viewport's *Show gaps*
 /// toggle, and the only thing the window varies about the scene.
-
-#[cfg(feature = "occt")]
-fn build_scene_occt(p: &Params, gaps: bool) -> (Vec<f32>, Vec<BinError>) {
-    let pieces = match gridfinity_model_backends::try_build_pieces_occt(p) {
+///
+/// The pieces are the ones the export writes -- the body's own split lines,
+/// carved out of the one solid -- so what the window shows apart is what the
+/// files hold separately, and a carve the kernel refuses here is the error it
+/// would be there. A baseplate is cut on **its own** lines, the union of every
+/// bin's `split_lines` that `optimize` staggers off the bin's, so it explodes
+/// along bands of its own and a plate piece visibly laps a seam of the bin
+/// above it. That is the interlock made visible.
+///
+/// `K` is whichever kernel the header is set to; the model states the body
+/// without naming one, so both answers reach here the same way.
+fn build_scene<K: MeshKernel>(p: &Params, gaps: bool) -> (Vec<f32>, Vec<BinError>) {
+    let pieces = match gridfinity::try_build_pieces_features::<K>(p) {
         Ok(pieces) => pieces,
         Err(error) => {
             return (
@@ -571,7 +609,7 @@ fn build_scene_occt(p: &Params, gaps: bool) -> (Vec<f32>, Vec<BinError>) {
         } else {
             DEBUG_BASE_COLOR
         };
-        let mut vertices = match shaded_occt(&piece.solid, color, false) {
+        let mut vertices = match shaded::<K>(&piece.solid, color, false) {
             Ok(vertices) => vertices,
             Err(msg) => {
                 return (
@@ -741,8 +779,34 @@ extern "C" {
     fn download_bytes(name: &str, mime: &str, bytes: &[u8]);
 }
 
+/// Which geometry kernel builds what the window shows.
+///
+/// `gridfinity-model` states a body in profiles, extrudes, lofts, booleans and
+/// fillets and names no kernel, so both answers are equally legitimate and the
+/// window can ask either one without a rebuild. The two are worth comparing on
+/// the same `Params` in the same session: they are not obliged to agree, and
+/// where they differ the picture is the report.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kernel {
+    /// Open CASCADE, through `gridfinity-occt`.
+    Occt,
+    /// The in-tree analytic B-rep kernel, `gridfinity-brep`.
+    Analytic,
+}
+
+impl Kernel {
+    /// The crate behind this kernel, as the status line names it.
+    fn crate_name(self) -> &'static str {
+        match self {
+            Kernel::Occt => "gridfinity-occt",
+            Kernel::Analytic => "gridfinity-brep",
+        }
+    }
+}
+
 struct App {
     params: Params,
+    kernel: Kernel,
     editor: Editor,
     debugger: Debugger,
     printer: PrinterProfile,
@@ -868,6 +932,7 @@ impl App {
             printer: DEFAULT_PRINTER,
             gpu,
             renderer,
+            kernel: Kernel::Occt,
             camera: Camera::default(),
             quality: Quality::default(),
             labels: Vec::new(),
@@ -888,32 +953,47 @@ impl App {
         }
         let debugging = false;
         let wf = wireframe::Wireframe::default();
-        #[cfg(not(feature = "occt"))]
-        let (mut verts, errors) = build_scene(&self.params, self.show_gaps);
-        #[cfg(feature = "occt")]
-        let (mut verts, errors) = build_scene_occt(&self.params, self.show_gaps);
+        let (mut verts, errors) = match self.kernel {
+            Kernel::Occt => build_scene::<OcctFeatures>(&self.params, self.show_gaps),
+            Kernel::Analytic => build_scene::<AnalyticFeatures>(&self.params, self.show_gaps),
+        };
         self.errors = errors;
         self.tri_count = verts.len() / (3 * MESH_STRIDE);
 
         if self.show_object_boxes && !self.params.bins.is_empty() {
-            verts.extend(object_box_vertices(
-                &self.object_boxes,
-                &self.params,
-                self.show_gaps,
-            ));
+            let (box_verts, box_errors) = match self.kernel {
+                Kernel::Occt => object_box_vertices::<OcctFeatures>(
+                    &self.object_boxes,
+                    &self.params,
+                    self.show_gaps,
+                ),
+                Kernel::Analytic => object_box_vertices::<AnalyticFeatures>(
+                    &self.object_boxes,
+                    &self.params,
+                    self.show_gaps,
+                ),
+            };
+            verts.extend(box_verts);
+            self.errors.extend(box_errors);
         }
         if !debugging && self.show_subbins {
-            let (insert_verts, insert_errors) =
-                subbin_vertices(&self.subbins, &self.params, self.show_gaps);
+            let (insert_verts, insert_errors) = match self.kernel {
+                Kernel::Occt => {
+                    subbin_vertices::<OcctFeatures>(&self.subbins, &self.params, self.show_gaps)
+                }
+                Kernel::Analytic => {
+                    subbin_vertices::<AnalyticFeatures>(&self.subbins, &self.params, self.show_gaps)
+                }
+            };
             verts.extend(insert_verts);
             self.errors.extend(insert_errors);
         }
         if !debugging && self.show_plate {
             if let Some(plate) = &self.plate {
-                #[cfg(not(feature = "occt"))]
-                let (plate_verts, plate_errors) = build_scene(plate, self.show_gaps);
-                #[cfg(feature = "occt")]
-                let (plate_verts, plate_errors) = build_scene_occt(plate, self.show_gaps);
+                let (plate_verts, plate_errors) = match self.kernel {
+                    Kernel::Occt => build_scene::<OcctFeatures>(plate, self.show_gaps),
+                    Kernel::Analytic => build_scene::<AnalyticFeatures>(plate, self.show_gaps),
+                };
                 verts.extend(plate_verts);
                 self.errors.extend(plate_errors);
             }
@@ -961,16 +1041,18 @@ impl App {
     fn config_report(&self) -> String {
         let mut out = self.params.rust_literal();
         out.push('\n');
-        match catch(|| {
-            gridfinity_model_backends::try_build_occt(&self.params).map_err(|e| e.to_string())
-        }) {
-            Ok(shape) => match shape.volume() {
-                Ok(volume) => out.push_str(&format!("// OCCT body volume: {volume:.3} mm^3\n")),
-                Err(error) => out.push_str(&format!("// OCCT volume query failed: {error}\n")),
-            },
+        // The volume is the one number that says whether the two kernels agree
+        // about this bin, so the report names the one that answered.
+        let volume = match self.kernel {
+            Kernel::Occt => body_volume::<OcctFeatures>(&self.params),
+            Kernel::Analytic => body_volume::<AnalyticFeatures>(&self.params),
+        };
+        let name = self.kernel.crate_name();
+        match volume {
+            Ok(volume) => out.push_str(&format!("// {name} body volume: {volume:.3} mm^3\n")),
             // `catch` turns a panic into this too, which is the case worth
             // exporting most: a bin the kernel cannot build at all.
-            Err(msg) => out.push_str(&format!("// build failed: {msg}\n")),
+            Err(msg) => out.push_str(&format!("// {name} build failed: {msg}\n")),
         }
         out
     }
@@ -1010,32 +1092,15 @@ impl App {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            #[cfg(not(feature = "occt"))]
-            let solid = match try_whole(&self.params) {
-                Ok(s) => s,
+            let (bytes, triangles) = match self.whole_body_stl() {
+                Ok(stl) => stl,
                 Err(msg) => {
                     self.status = format!("Export failed: {msg}");
                     return;
                 }
             };
-            #[cfg(not(feature = "occt"))]
-            let mesh = tessellate(&solid, EXPORT_RES).to_mesh();
-            #[cfg(feature = "occt")]
-            let mesh = match gridfinity_model_backends::try_build_occt(&self.params)
-                .map_err(|e| e.to_string())
-                .and_then(|shape| shape.tessellate(0.02).map_err(|e| e.to_string()))
-            {
-                Ok(mesh) => mesh,
-                Err(msg) => {
-                    self.status = format!("Export failed: {msg}");
-                    return;
-                }
-            };
-            download_bytes("gridfinity-bin.stl", "model/stl", &mesh.to_stl_binary());
-            self.status = format!(
-                "Downloaded gridfinity-bin.stl ({} triangles)",
-                mesh.tri_count()
-            );
+            download_bytes("gridfinity-bin.stl", "model/stl", &bytes);
+            self.status = format!("Downloaded gridfinity-bin.stl ({triangles} triangles)");
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = rfd::FileDialog::new()
@@ -1043,34 +1108,16 @@ impl App {
             .add_filter("STL", &["stl"])
             .save_file()
         {
-            #[cfg(not(feature = "occt"))]
-            let solid = match try_whole(&self.params) {
-                Ok(s) => s,
+            let (bytes, triangles) = match self.whole_body_stl() {
+                Ok(stl) => stl,
                 Err(msg) => {
                     self.status = format!("Export failed: {msg}");
                     return;
                 }
             };
-            #[cfg(not(feature = "occt"))]
-            let mesh = tessellate(&solid, EXPORT_RES).to_mesh();
-            #[cfg(feature = "occt")]
-            let mesh = match gridfinity_model_backends::try_build_occt(&self.params)
-                .map_err(|e| e.to_string())
-                .and_then(|shape| shape.tessellate(0.02).map_err(|e| e.to_string()))
-            {
-                Ok(mesh) => mesh,
-                Err(msg) => {
-                    self.status = format!("Export failed: {msg}");
-                    return;
-                }
-            };
-            match std::fs::write(&path, mesh.to_stl_binary()) {
+            match std::fs::write(&path, &bytes) {
                 Ok(()) => {
-                    self.status = format!(
-                        "Exported {} ({} triangles)",
-                        path.display(),
-                        mesh.tri_count()
-                    )
+                    self.status = format!("Exported {} ({triangles} triangles)", path.display())
                 }
                 Err(e) => self.status = format!("Export failed: {e}"),
             }
@@ -1082,20 +1129,11 @@ impl App {
             self.status = "Cannot export: fix the failed bin first".into();
             return;
         }
-        #[cfg(not(feature = "occt"))]
-        let pieces = match catch(|| gridfinity::try_build_pieces(&self.params)) {
-            Ok(p) => p,
-            Err(msg) => {
-                self.status = format!("Export failed: {msg}");
-                return;
-            }
-        };
-        #[cfg(feature = "occt")]
-        let pieces = match catch(|| {
-            gridfinity_model_backends::try_build_pieces_occt(&self.params)
-                .map_err(|e| e.to_string())
-        }) {
-            Ok(p) => p,
+        let pieces = match match self.kernel {
+            Kernel::Occt => piece_stls::<OcctFeatures>(&self.params),
+            Kernel::Analytic => piece_stls::<AnalyticFeatures>(&self.params),
+        } {
+            Ok(pieces) => pieces,
             Err(msg) => {
                 self.status = format!("Export failed: {msg}");
                 return;
@@ -1104,15 +1142,8 @@ impl App {
         #[cfg(target_arch = "wasm32")]
         {
             let n = pieces.len();
-            for piece in &pieces {
-                #[cfg(not(feature = "occt"))]
-                let mesh = tessellate(&piece.solid, EXPORT_RES).to_mesh();
-                #[cfg(feature = "occt")]
-                let mesh = piece
-                    .solid
-                    .tessellate(0.02)
-                    .expect("previewed OCCT piece tessellates");
-                download_bytes(&piece.name, "model/stl", &mesh.to_stl_binary());
+            for (name, bytes) in &pieces {
+                download_bytes(name, "model/stl", bytes);
             }
             self.status = format!("Downloaded {n} piece(s)");
         }
@@ -1122,27 +1153,25 @@ impl App {
                 return;
             };
             let mut n = 0usize;
-            for piece in &pieces {
-                #[cfg(not(feature = "occt"))]
-                let mesh = tessellate(&piece.solid, EXPORT_RES).to_mesh();
-                #[cfg(feature = "occt")]
-                let mesh = match piece.solid.tessellate(0.02) {
-                    Ok(mesh) => mesh,
-                    Err(e) => {
-                        self.status = format!("Export failed at {}: {e}", piece.name);
-                        return;
-                    }
-                };
-                let path = dir.join(&piece.name);
-                match std::fs::write(&path, mesh.to_stl_binary()) {
+            for (name, bytes) in &pieces {
+                let path = dir.join(name);
+                match std::fs::write(&path, bytes) {
                     Ok(()) => n += 1,
                     Err(e) => {
-                        self.status = format!("Export failed at {}: {e}", piece.name);
+                        self.status = format!("Export failed at {name}: {e}");
                         return;
                     }
                 }
             }
             self.status = format!("Exported {n} piece(s) to {}", dir.display());
+        }
+    }
+
+    /// The whole body as an STL, from whichever kernel the header is set to.
+    fn whole_body_stl(&self) -> Result<(Vec<u8>, usize), String> {
+        match self.kernel {
+            Kernel::Occt => body_stl::<OcctFeatures>(&self.params),
+            Kernel::Analytic => body_stl::<AnalyticFeatures>(&self.params),
         }
     }
 }
@@ -1288,6 +1317,28 @@ impl App {
             .changed()
             {
                 self.debugger.set_shown(workspace == Workspace::Debugger);
+                self.dirty = true;
+                self.program_dirty = true;
+            }
+            ui.add_space(12.0);
+            // Which kernel draws the scene. The model is stated without naming
+            // one, so this is a rebuild and nothing more -- and `regenerate`
+            // is asked not to reframe, so the two bodies can be compared from
+            // the same camera one click apart.
+            let mut kernel = self.kernel;
+            if widgets::segmented(
+                ui,
+                &mut kernel,
+                &[(Kernel::Occt, "OCCT"), (Kernel::Analytic, "Analytic")],
+                false,
+            )
+            .on_hover_text(
+                "Which geometry kernel builds the body: Open CASCADE, or the in-tree analytic                  kernel `gridfinity-brep`. The model names neither, so the same bin can be                  asked of either.",
+            )
+            .changed()
+            {
+                self.kernel = kernel;
+                self.status = format!("Building with {}", kernel.crate_name());
                 self.dirty = true;
                 self.program_dirty = true;
             }
@@ -1484,27 +1535,6 @@ mod tests {
     use gridfinity_model::layout::{Axis, GridCell, SplitLine};
     use gridfinity_sketch::math::Vec3 as KernelVec3;
 
-    /// A builder that refuses everything, so the failure path is exercised
-    /// without asking the kernel for a bin it cannot make.
-    #[cfg(not(feature = "occt"))]
-    fn always_fails(_: &Params, _: &LogicalBin) -> Result<Solid, String> {
-        Err("refused by the test builder".to_string())
-    }
-
-    fn bins_at(cells: &[GridCell]) -> Params {
-        Params {
-            bins: cells
-                .iter()
-                .map(|&c| LogicalBin {
-                    cells: vec![c],
-                    ..Default::default()
-                })
-                .collect(),
-            height_units: 1,
-            ..Params::default()
-        }
-    }
-
     fn flags(verts: &[f32]) -> (usize, usize) {
         let mut good = 0;
         let mut bad = 0;
@@ -1518,53 +1548,18 @@ mod tests {
         (good, bad)
     }
 
-    #[cfg(not(feature = "occt"))]
-    #[test]
-    fn a_bin_that_cannot_be_built_is_reported_not_fatal() {
-        let p = bins_at(&[GridCell { x: 0, y: 0 }]);
-        let (verts, errors) = build_scene_with(&p, always_fails, true);
-        assert_eq!(errors.len(), 1, "the one bad bin should be reported once");
-        assert_eq!(errors[0].bin, 0);
-        assert!(
-            !errors[0].msg.is_empty(),
-            "the failure needs a message to show"
-        );
-        let (good, bad) = flags(&verts);
-        assert!(bad > 0, "the failed bin needs placeholder geometry to glow");
-        assert_eq!(
-            good, 0,
-            "nothing else built, so nothing should be unflagged"
-        );
-    }
-
-    #[cfg(not(feature = "occt"))]
-    #[test]
-    fn a_valid_layout_reports_nothing_and_flags_nothing() {
-        let (verts, errors) = build_scene(&Params::default(), true);
-        assert!(
-            errors.is_empty(),
-            "default bin should build: {:?}",
-            errors[0].msg
-        );
-        let (good, bad) = flags(&verts);
-        assert!(good > 0);
-        assert_eq!(bad, 0, "a healthy bin must not be flagged");
-    }
-
-    #[cfg(not(feature = "occt"))]
-    #[test]
-    fn a_failed_bin_does_not_take_its_neighbours_with_it() {
-        let p = bins_at(&[GridCell { x: 0, y: 0 }, GridCell { x: 4, y: 0 }]);
-        let (verts, errors) = build_scene_with(&p, always_fails, true);
-        assert_eq!(errors.len(), 2, "both bins were refused");
-        assert_eq!(errors.iter().map(|e| e.bin).collect::<Vec<_>>(), vec![0, 1]);
-
-        let (ok_verts, ok_errors) = build_scene(&p, true);
-        assert!(ok_errors.is_empty());
-        assert!(
-            ok_verts.len() > verts.len(),
-            "real geometry beats placeholders"
-        );
+    both_kernels! {
+        fn a_valid_layout_reports_nothing_and_flags_nothing<K>() {
+            let (verts, errors) = build_scene::<K>(&Params::default(), true);
+            assert!(
+                errors.is_empty(),
+                "default bin should build: {:?}",
+                errors[0].msg
+            );
+            let (good, bad) = flags(&verts);
+            assert!(good > 0);
+            assert_eq!(bad, 0, "a healthy bin must not be flagged");
+        }
     }
 
     /// A bin of `cells` in one piece, and the same bin cut on `splits`.
@@ -1659,36 +1654,36 @@ mod tests {
         );
     }
 
-    #[cfg(not(feature = "occt"))]
-    #[test]
-    fn a_split_bin_previews_as_pieces_a_gap_apart() {
-        let cells = [GridCell { x: 0, y: 0 }, GridCell { x: 1, y: 0 }];
-        let (whole, errors) = build_scene(&split_bin(&cells, &[]), true);
-        assert!(errors.is_empty(), "the uncut bin must build");
-        let (cut, errors) = build_scene(
-            &split_bin(
-                &cells,
-                &[SplitLine {
-                    axis: Axis::X,
-                    index: 1,
-                }],
-            ),
-            true,
-        );
-        assert!(errors.is_empty(), "the cut bin must build");
+    both_kernels! {
+        fn a_split_bin_previews_as_pieces_a_gap_apart<K>() {
+            let cells = [GridCell { x: 0, y: 0 }, GridCell { x: 1, y: 0 }];
+            let (whole, errors) = build_scene::<K>(&split_bin(&cells, &[]), true);
+            assert!(errors.is_empty(), "the uncut bin must build");
+            let (cut, errors) = build_scene::<K>(
+                &split_bin(
+                    &cells,
+                    &[SplitLine {
+                        axis: Axis::X,
+                        index: 1,
+                    }],
+                ),
+                true,
+            );
+            assert!(errors.is_empty(), "the cut bin must build");
 
-        let (whole_min, whole_max) = vert_bounds(&whole);
-        let (cut_min, cut_max) = vert_bounds(&cut);
-        assert!(
-            ((cut_max.x - cut_min.x) - (whole_max.x - whole_min.x) - SPLIT_APART_MM).abs() < 1e-3,
-            "one cut opens by one {SPLIT_APART_MM} mm gap, so the bin does not go from {} to {}",
-            whole_max.x - whole_min.x,
-            cut_max.x - cut_min.x
-        );
-        assert!(
-            (cut_min.y - whole_min.y).abs() < 1e-3 && (cut_max.y - whole_max.y).abs() < 1e-3,
-            "a bin cut across x moves nothing in y"
-        );
+            let (whole_min, whole_max) = vert_bounds(&whole);
+            let (cut_min, cut_max) = vert_bounds(&cut);
+            assert!(
+                ((cut_max.x - cut_min.x) - (whole_max.x - whole_min.x) - SPLIT_APART_MM).abs() < 1e-3,
+                "one cut opens by one {SPLIT_APART_MM} mm gap, so the bin does not go from {} to {}",
+                whole_max.x - whole_min.x,
+                cut_max.x - cut_min.x
+            );
+            assert!(
+                (cut_min.y - whole_min.y).abs() < 1e-3 && (cut_max.y - whole_max.y).abs() < 1e-3,
+                "a bin cut across x moves nothing in y"
+            );
+        }
     }
 
     fn boxed(
@@ -2011,40 +2006,44 @@ mod tests {
         );
     }
 
-    /// The plate the bin drops into is cut and exploded exactly as the bin is,
-    /// on its own lines. Without it a split baseplate previewed as one solid,
-    /// which is the picture of an assembly that does not come apart.
-    #[cfg(not(feature = "occt"))]
-    #[test]
-    fn a_split_baseplate_previews_as_pieces_a_gap_apart() {
-        let cells = [GridCell { x: 0, y: 0 }, GridCell { x: 1, y: 0 }];
-        let plate = |splits: &[SplitLine]| Params {
-            mode: Mode::Baseplate,
-            ..split_bin(&cells, splits)
-        };
-        let (whole, errors) = build_scene(&plate(&[]), true);
-        assert!(errors.is_empty(), "the uncut plate must build");
-        let (cut, errors) = build_scene(
-            &plate(&[SplitLine {
-                axis: Axis::X,
-                index: 1,
-            }]),
-            true,
-        );
-        assert!(errors.is_empty(), "the cut plate must build");
+    both_kernels! {
+        /// The plate the bin drops into is cut and exploded exactly as the bin is,
+        /// on its own lines. Without it a split baseplate previewed as one solid,
+        /// which is the picture of an assembly that does not come apart.
+        fn a_split_baseplate_previews_as_pieces_a_gap_apart<K>() {
+            let cells = [GridCell { x: 0, y: 0 }, GridCell { x: 1, y: 0 }];
+            let plate = |splits: &[SplitLine]| Params {
+                mode: Mode::Baseplate,
+                ..split_bin(&cells, splits)
+            };
+            let (whole, errors) = build_scene::<K>(&plate(&[]), true);
+            assert!(
+                errors.is_empty(),
+                "the uncut plate must build: {}",
+                errors[0].msg
+            );
+            let (cut, errors) = build_scene::<K>(
+                &plate(&[SplitLine {
+                    axis: Axis::X,
+                    index: 1,
+                }]),
+                true,
+            );
+            assert!(errors.is_empty(), "the cut plate must build");
 
-        let (whole_min, whole_max) = vert_bounds(&whole);
-        let (cut_min, cut_max) = vert_bounds(&cut);
-        assert!(
-            ((cut_max.x - cut_min.x) - (whole_max.x - whole_min.x) - SPLIT_APART_MM).abs() < 1e-3,
-            "one cut opens the plate by one {SPLIT_APART_MM} mm gap, not from {} to {}",
-            whole_max.x - whole_min.x,
-            cut_max.x - cut_min.x
-        );
-        assert!(
-            (cut_min.y - whole_min.y).abs() < 1e-3 && (cut_max.y - whole_max.y).abs() < 1e-3,
-            "a plate cut across x moves nothing in y"
-        );
+            let (whole_min, whole_max) = vert_bounds(&whole);
+            let (cut_min, cut_max) = vert_bounds(&cut);
+            assert!(
+                ((cut_max.x - cut_min.x) - (whole_max.x - whole_min.x) - SPLIT_APART_MM).abs() < 1e-3,
+                "one cut opens the plate by one {SPLIT_APART_MM} mm gap, not from {} to {}",
+                whole_max.x - whole_min.x,
+                cut_max.x - cut_min.x
+            );
+            assert!(
+                (cut_min.y - whole_min.y).abs() < 1e-3 && (cut_max.y - whole_max.y).abs() < 1e-3,
+                "a plate cut across x moves nothing in y"
+            );
+        }
     }
 
     /// The two bodies explode along their **own** bands, which is the whole
@@ -2091,85 +2090,76 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_object_box_is_cut_and_moved_with_the_piece_it_lies_in() {
-        let cells = [GridCell { x: 0, y: 0 }, GridCell { x: 1, y: 0 }];
-        let params = split_bin(
-            &cells,
-            &[SplitLine {
-                axis: Axis::X,
-                index: 1,
-            }],
-        );
-        let pitch = gridfinity::GRID_PITCH;
-        let across = optimize::ObjectBox {
-            name: "across the cut".to_string(),
-            instance: 0,
-            bin: 0,
-            min: KernelVec3::new(0.25 * pitch, 0.25 * pitch, 0.0),
-            max: KernelVec3::new(1.75 * pitch, 0.75 * pitch, 5.0),
-            fits: true,
-        };
-        let verts = object_box_vertices(std::slice::from_ref(&across), &params, true);
-        let (min, max) = vert_bounds(&verts);
-        assert!(
-            ((max.x - min.x) - (across.max.x - across.min.x) as f32 - SPLIT_APART_MM).abs() < 1e-3,
-            "the two halves of the box open by the same gap the bin does, not {} from {}",
-            max.x - min.x,
-            across.max.x - across.min.x
-        );
-        assert!(
-            (max.z - across.max.z as f32).abs() < 1e-3
-                && (min.z - across.min.z as f32).abs() < 1e-3,
-            "a cut is vertical, so it takes nothing off the box's height"
-        );
-        let (good, bad) = flags(&verts);
-        assert!(good > 0 && bad == 0, "an object that fits is drawn plain");
-    }
+    both_kernels! {
+        fn an_object_box_is_cut_and_moved_with_the_piece_it_lies_in<K>() {
+            let cells = [GridCell { x: 0, y: 0 }, GridCell { x: 1, y: 0 }];
+            let params = split_bin(
+                &cells,
+                &[SplitLine {
+                    axis: Axis::X,
+                    index: 1,
+                }],
+            );
+            let pitch = gridfinity::GRID_PITCH;
+            let across = optimize::ObjectBox {
+                name: "across the cut".to_string(),
+                instance: 0,
+                bin: 0,
+                min: KernelVec3::new(0.25 * pitch, 0.25 * pitch, 0.0),
+                max: KernelVec3::new(1.75 * pitch, 0.75 * pitch, 5.0),
+                fits: true,
+            };
+            let (verts, errors) =
+                object_box_vertices::<K>(std::slice::from_ref(&across), &params, true);
+            assert!(
+                errors.is_empty(),
+                "a positive box builds: {}",
+                errors[0].msg
+            );
+            let (min, max) = vert_bounds(&verts);
+            assert!(
+                ((max.x - min.x) - (across.max.x - across.min.x) as f32 - SPLIT_APART_MM).abs() < 1e-3,
+                "the two halves of the box open by the same gap the bin does, not {} from {}",
+                max.x - min.x,
+                across.max.x - across.min.x
+            );
+            assert!(
+                (max.z - across.max.z as f32).abs() < 1e-3
+                    && (min.z - across.min.z as f32).abs() < 1e-3,
+                "a cut is vertical, so it takes nothing off the box's height"
+            );
+            let (good, bad) = flags(&verts);
+            assert!(good > 0 && bad == 0, "an object that fits is drawn plain");
+        }
 
-    #[test]
-    fn an_object_that_does_not_fit_is_flagged_rather_than_hidden() {
-        let params = split_bin(&[GridCell { x: 0, y: 0 }], &[]);
-        let tall = optimize::ObjectBox {
-            name: "too tall".to_string(),
-            instance: 0,
-            bin: 0,
-            min: KernelVec3::new(5.0, 5.0, 0.0),
-            max: KernelVec3::new(30.0, 30.0, 400.0),
-            fits: false,
-        };
-        let verts = object_box_vertices(std::slice::from_ref(&tall), &params, true);
-        let (_, max) = vert_bounds(&verts);
-        assert!(
-            (max.z - 400.0).abs() < 1e-3,
-            "the box stands its full height, not {}",
-            max.z
-        );
-        let (good, bad) = flags(&verts);
-        assert!(
-            bad > 0 && good == 0,
-            "every vertex of a box that does not fit is flagged"
-        );
-    }
-
-    #[cfg(not(feature = "occt"))]
-    #[test]
-    fn the_placeholder_sits_on_the_failed_bin_footprint() {
-        let p = bins_at(&[GridCell { x: 2, y: 1 }]);
-        let (verts, _) = build_scene_with(&p, always_fails, true);
-        let (min, max) = vert_bounds(&verts);
-        let pitch = gridfinity::GRID_PITCH as f32;
-        assert!(
-            min.x > 2.0 * pitch - 1.0 && max.x < 3.0 * pitch + 1.0,
-            "x {min:?}..{max:?}"
-        );
-        assert!(
-            min.y > 1.0 * pitch - 1.0 && max.y < 2.0 * pitch + 1.0,
-            "y {min:?}..{max:?}"
-        );
-        assert!(
-            (max.z - gridfinity::HEIGHT_PER_UNIT as f32).abs() < 1e-3,
-            "one height unit tall"
-        );
+        fn an_object_that_does_not_fit_is_flagged_rather_than_hidden<K>() {
+            let params = split_bin(&[GridCell { x: 0, y: 0 }], &[]);
+            let tall = optimize::ObjectBox {
+                name: "too tall".to_string(),
+                instance: 0,
+                bin: 0,
+                min: KernelVec3::new(5.0, 5.0, 0.0),
+                max: KernelVec3::new(30.0, 30.0, 400.0),
+                fits: false,
+            };
+            let (verts, errors) =
+                object_box_vertices::<K>(std::slice::from_ref(&tall), &params, true);
+            assert!(
+                errors.is_empty(),
+                "a positive box builds: {}",
+                errors[0].msg
+            );
+            let (_, max) = vert_bounds(&verts);
+            assert!(
+                (max.z - 400.0).abs() < 1e-3,
+                "the box stands its full height, not {}",
+                max.z
+            );
+            let (good, bad) = flags(&verts);
+            assert!(
+                bad > 0 && good == 0,
+                "every vertex of a box that does not fit is flagged"
+            );
+        }
     }
 }

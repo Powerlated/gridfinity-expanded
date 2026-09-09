@@ -2,13 +2,12 @@
 //! formats it asked for.
 //!
 //! `Format` is that choice. STL is triangles and one file per printable piece,
-//! so `write_stl_dir` tessellates each piece at `EXPORT_RES` and writes it into
-//! a directory under the name the model gave it. Parasolid X_T is the analytic
-//! B-rep and one multi-body file, so `write_xt` hands every piece's `Solid`
-//! straight to the kernel's transmit writer with nothing tessellated on the way.
-//! Either returns one `Written` per file, carrying what the report prints about
-//! it. A kernel refusal is returned as an error and leaves no partial file
-//! behind.
+//! so `write_occt_stl_dir` tessellates each piece and writes it into a directory
+//! under the name the model gave it. Parasolid X_T is B-rep and one multi-body
+//! file, so `write_occt_xt` hands every piece's shape straight to the transmit
+//! writer with nothing tessellated on the way. Either returns one `Written` per
+//! file, carrying what the report prints about it. A kernel refusal is returned
+//! as an error and leaves no partial file behind.
 //!
 //! `Format` also owns the relationship between a format and the path that can
 //! hold it -- `EXTENSION`, `inferred_from`, `check_extension` -- because that is
@@ -17,10 +16,6 @@
 
 use clap::ValueEnum;
 use std::path::{Path, PathBuf};
-
-/// How finely a piece is sampled on the way to triangles. The same resolution
-/// the window's own STL export uses, so a piece exported either way is the same
-/// file.
 
 /// The two wired export formats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -119,14 +114,12 @@ pub struct Written {
 }
 
 /// One owned native body ready for an optimizer export.
-#[cfg(feature = "occt")]
 pub struct OcctBody<'a> {
     pub name: &'a str,
     pub shape: &'a gridfinity_occt::Shape,
 }
 
 /// Native OCCT bodies written as one binary STL apiece.
-#[cfg(feature = "occt")]
 pub fn write_occt_stl_dir(dir: &Path, bodies: &[OcctBody<'_>]) -> Result<Vec<Written>, String> {
     assert!(
         !bodies.is_empty(),
@@ -164,13 +157,18 @@ pub fn write_occt_stl_dir(dir: &Path, bodies: &[OcctBody<'_>]) -> Result<Vec<Wri
 }
 
 /// Native OCCT bodies written into one Parasolid transmit file.
-#[cfg(feature = "occt")]
 pub fn write_occt_xt(path: &Path, bodies: &[OcctBody<'_>]) -> Result<Written, String> {
     assert!(
         !bodies.is_empty(),
         "an OCCT X_T export contains at least one body"
     );
     let shapes: Vec<&gridfinity_occt::Shape> = bodies.iter().map(|body| body.shape).collect();
+    #[cfg(not(feature = "occt"))]
+    let text: String = {
+        let _ = shapes;
+        return Err("Parasolid X_T needs a linked OCCT; build with --features occt".to_string());
+    };
+    #[cfg(feature = "occt")]
     let text = gridfinity_xt::occt::to_xt_text(&shapes).map_err(|e| e.to_string())?;
     std::fs::write(path, text.as_bytes())
         .map_err(|e| format!("could not write {}: {e}", path.display()))?;
@@ -178,62 +176,5 @@ pub fn write_occt_xt(path: &Path, bodies: &[OcctBody<'_>]) -> Result<Written, St
         path: path.to_path_buf(),
         bytes: text.len(),
         contents: Contents::Bodies(bodies.len()),
-    })
-}
-
-/// Every piece written into `dir` as its own binary STL, named as the model
-/// names it. The directory is created when it does not exist.
-///
-/// Every piece is tessellated before any file is written, so a piece the
-/// tessellator refuses -- `tessellate` asserts its own mesh is watertight --
-/// leaves the directory as it found it rather than half a set of parts.
-#[cfg(not(feature = "occt"))]
-pub fn write_stl_dir(dir: &Path, pieces: &[Body<'_>]) -> Result<Vec<Written>, String> {
-    assert!(
-        !pieces.is_empty(),
-        "an export with no pieces reached the writer, which has nothing to write"
-    );
-    let files: Vec<(PathBuf, Vec<u8>, usize)> = pieces
-        .iter()
-        .map(|piece| {
-            let mesh = tessellate(piece.solid, EXPORT_RES).to_mesh();
-            (dir.join(piece.name), mesh.to_stl_binary(), mesh.tri_count())
-        })
-        .collect();
-    std::fs::create_dir_all(dir).map_err(|e| {
-        format!(
-            "could not create the output directory {}: {e}",
-            dir.display()
-        )
-    })?;
-    let mut out = Vec::with_capacity(pieces.len());
-    for (path, bytes, tris) in files {
-        std::fs::write(&path, &bytes)
-            .map_err(|e| format!("could not write {}: {e}", path.display()))?;
-        out.push(Written {
-            path,
-            bytes: bytes.len(),
-            contents: Contents::Triangles(tris),
-        });
-    }
-    Ok(out)
-}
-
-/// Every piece written into one Parasolid transmit file as its own body, in the
-/// order the model built them.
-#[cfg(not(feature = "occt"))]
-pub fn write_xt(path: &Path, pieces: &[Body<'_>]) -> Result<Written, String> {
-    assert!(
-        !pieces.is_empty(),
-        "an export with no pieces reached the writer, which has nothing to write"
-    );
-    let bodies: Vec<&Solid> = pieces.iter().map(|p| p.solid).collect();
-    let text = to_xt_text(&bodies)?;
-    std::fs::write(path, text.as_bytes())
-        .map_err(|e| format!("could not write {}: {e}", path.display()))?;
-    Ok(Written {
-        path: path.to_path_buf(),
-        bytes: text.len(),
-        contents: Contents::Bodies(pieces.len()),
     })
 }

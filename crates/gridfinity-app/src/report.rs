@@ -15,10 +15,9 @@
 use crate::export::{Contents, Written};
 use crate::grouping::score as grouping_score;
 use crate::optimize::{Built, Run};
-#[cfg(feature = "occt")]
-use gridfinity_occt::Shape as Solid;
 use gridfinity_model::layout::{Axis, GridFootprint, Piece, SplitLine};
 use gridfinity_model::printers::{BED_MARGIN, BedFitResult, PrinterProfile, check_bed_fit};
+use gridfinity_model_backends::MeshKernel;
 use gridfinity_project::rects::{Rect, inflate_parts, parts_bounds, union_area};
 use gridfinity_project::tidy::score as layout_score;
 use std::time::Duration;
@@ -96,7 +95,7 @@ fn row(cells: &str) {
 
 /// The whole report for a finished run, in the order a reader wants it: what was
 /// asked for, what happened, what was written, and what to worry about.
-pub fn print(run: &Run, written: &[Written]) {
+pub fn print<K: MeshKernel>(run: &Run<K>, written: &[Written]) {
     drawer(run);
     objects(run);
     packing(run);
@@ -113,7 +112,7 @@ pub fn print(run: &Run, written: &[Written]) {
 
 /// The drawer as it resolved: the grid it holds, the millimetres it does not,
 /// and the rectangle the packer was given.
-fn drawer(run: &Run) {
+fn drawer<K: MeshKernel>(run: &Run<K>) {
     let pitch = run.spec.pitch;
     let (cols, rows) = (run.grid.cols, run.grid.rows);
     heading("Drawer");
@@ -180,7 +179,7 @@ fn drawer(run: &Run) {
 /// else to say about a choice the command line made. An automatic run that fell
 /// back has to say why, or the reader is left to guess whether the large body
 /// was preferred or merely unavoidable.
-fn fitted_as(run: &Run) -> String {
+fn fitted_as<K: MeshKernel>(run: &Run<K>) -> String {
     let shared = run.bins.iter().filter(|b| b.objects.len() > 1).count();
     let built = match run.built {
         Built::Walls => format!(
@@ -209,7 +208,7 @@ fn fitted_as(run: &Run) -> String {
 /// The claim is what the packer worked with -- for an object given an insert
 /// that is the insert's outer box less the fillet it hands back -- while the
 /// area is the object's own, as the file declares it.
-fn objects(run: &Run) {
+fn objects<K: MeshKernel>(run: &Run<K>) {
     heading("Objects");
     if run.spec.objects.is_empty() {
         row("(none -- the drawer is one empty bin)");
@@ -276,7 +275,7 @@ fn claim_bounds(parts: &[Rect], margin: f64) -> Rect {
 /// The object area is the objects' own; the claimed area is what was packed, so
 /// the gap between them is clearance, reserved fillet, dividers and the walls of
 /// any insert.
-fn packing(run: &Run) {
+fn packing<K: MeshKernel>(run: &Run<K>) {
     let wanted: u32 = run.spec.objects.iter().map(|o| o.pack.quantity).sum();
     let placed = run.result.placements.len() as u32;
     let area = run.area.area();
@@ -359,7 +358,7 @@ fn packing(run: &Run) {
 /// print as percentages and the score is their weighted sum. Read off the
 /// `PackResult`, which carries the winning pass's own reading: the number here
 /// is the number the search minimised, not a second opinion about the layout.
-fn tidiness(run: &Run) {
+fn tidiness<K: MeshKernel>(run: &Run<K>) {
     let t = &run.result.tidiness;
     field(
         "tidiness",
@@ -379,7 +378,7 @@ fn tidiness(run: &Run) {
 
 /// Where every instance ended up: the compartment interior it was given, in the
 /// drawer's own millimetres, read down the drawer and then across it.
-fn placements(run: &Run) {
+fn placements<K: MeshKernel>(run: &Run<K>) {
     if run.result.placements.is_empty() {
         return;
     }
@@ -424,7 +423,7 @@ fn placements(run: &Run) {
 /// A hybrid fit prints its `grouping` here too, the way `Packing` prints its
 /// tidiness: the six terms are what decided which objects share a bin, and a
 /// weight that reads oddly on a real drawer is only visible as its term.
-fn bins(run: &Run) {
+fn bins<K: MeshKernel>(run: &Run<K>) {
     if run.bins.is_empty() {
         return;
     }
@@ -471,7 +470,7 @@ fn bins(run: &Run) {
 /// A bin *is* what is in it, and the model names its pieces by position rather
 /// than by what is in them, so without this the report names every object and
 /// every file and leaves the reader to pair them off by order.
-fn built_as(run: &Run, index: usize) -> String {
+fn built_as<K: MeshKernel>(run: &Run<K>, index: usize) -> String {
     let Some(piece) = run.pieces.iter().find(|p| p.bin == index) else {
         return "-".to_string();
     };
@@ -487,7 +486,7 @@ fn built_as(run: &Run, index: usize) -> String {
 ///
 /// Read off each built insert's own `SubbinSpec`, which is the declaration the
 /// geometry was built from, so the measurements printed are the measurements cut.
-fn subbins(run: &Run) {
+fn subbins<K: MeshKernel>(run: &Run<K>) {
     if run.subbins.is_empty() {
         return;
     }
@@ -532,7 +531,7 @@ fn subbins(run: &Run) {
 /// What became of the cavity: how much of it was hollowed into compartments, how
 /// much stands as material, what settling the packed layout took, and what
 /// happened to the dividers the packer derives between two claims.
-fn dividers(run: &Run) {
+fn dividers<K: MeshKernel>(run: &Run<K>) {
     let pocket_area: f64 = run.pockets.iter().map(|k| k.width * k.depth).sum();
     let pitch = run.spec.pitch;
     let (interior, whose) = match run.built {
@@ -605,7 +604,7 @@ fn dividers(run: &Run) {
 
 /// What became of the rounding the model asked for: an inside corner the kernel
 /// could not blend comes out sharp, and nothing else in the report would say so.
-fn rounding(run: &Run) {
+fn rounding<K: MeshKernel>(run: &Run<K>) {
     let blends = &run.blends;
     heading("Rounding");
     field(
@@ -643,7 +642,7 @@ fn rounding(run: &Run) {
 
 /// Whether the bin fits the bed, where it had to be cut, and how each piece
 /// fares.
-fn printing(run: &Run) {
+fn printing<K: MeshKernel>(run: &Run<K>) {
     let printer = run.spec.printer;
     heading("Printing");
     field(
@@ -732,11 +731,11 @@ fn printing(run: &Run) {
         (&run.baseplate, &run.plate_parts),
     ] {
         for (piece, part) in pieces.iter().zip(parts) {
-            piece_row(&piece.name, part, &piece.solid, printer);
+            piece_row::<K>(&piece.name, part, &piece.solid, printer);
         }
     }
     for insert in &run.subbins {
-        body_row(&insert.name, &insert.solid, printer);
+        body_row::<K>(&insert.name, &insert.solid, printer);
     }
 }
 
@@ -772,7 +771,7 @@ fn cut_lines(lines: &[SplitLine]) -> String {
 /// Read off `Run::interlocked`, so the line and the geometry cannot disagree.
 /// The uncut cases are named separately because they are the strongest interlock
 /// and read as an accident otherwise.
-fn interlock(run: &Run) -> String {
+fn interlock<K: MeshKernel>(run: &Run<K>) -> String {
     if !run.interlocked() {
         return "none -- no staggered plan for the plate prints, so it is cut on the bin's own \
                 lines and the stack parts along them"
@@ -810,8 +809,8 @@ fn placement(fit: &BedFitResult) -> String {
 /// bin's and so covers different cells; the millimetres are measured off each
 /// piece's own solid, because neither body is its cells -- a bin is inset from
 /// them and a fitted baseplate spans past them by the drawer's margin.
-fn piece_row(name: &str, part: &Piece, solid: &Solid, printer: PrinterProfile) {
-    let (width, depth) = footprint_mm(solid);
+fn piece_row<K: MeshKernel>(name: &str, part: &Piece, solid: &K::Shape, printer: PrinterProfile) {
+    let (width, depth) = footprint_mm::<K>(solid);
     let fit = printer.bed_fit_mm(width, depth);
     let footprint =
         GridFootprint::from_cells(&part.cells).map_or((0, 0), |f| (f.width_cells, f.depth_cells));
@@ -831,8 +830,8 @@ fn piece_row(name: &str, part: &Piece, solid: &Solid, printer: PrinterProfile) {
 ///
 /// An insert is cut for nothing -- it is a small box printed whole -- so where a
 /// piece's row names the cells it covers, this one names what it is instead.
-fn body_row(name: &str, solid: &Solid, printer: PrinterProfile) {
-    let (width, depth) = footprint_mm(solid);
+fn body_row<K: MeshKernel>(name: &str, solid: &K::Shape, printer: PrinterProfile) {
+    let (width, depth) = footprint_mm::<K>(solid);
     let fit = printer.bed_fit_mm(width, depth);
     row(&format!(
         "  {:<38}{:>13}  {} x {} mm  {}",
@@ -853,7 +852,7 @@ fn body_row(name: &str, solid: &Solid, printer: PrinterProfile) {
 /// material inside it, and carrying nothing that no face or edge names. This
 /// section says so with the numbers it holds, because a check that leaves no
 /// trace in the output is indistinguishable from one that never ran.
-fn soundness(run: &Run) {
+fn soundness<K: MeshKernel>(run: &Run<K>) {
     heading("Soundness");
     field(
         "checked",
@@ -879,7 +878,7 @@ fn soundness(run: &Run) {
     }
 }
 
-fn output(run: &Run, written: &[Written]) {
+fn output<K: MeshKernel>(run: &Run<K>, written: &[Written]) {
     heading("Output");
     for w in written {
         let contents = match w.contents {
@@ -910,28 +909,9 @@ fn output(run: &Run, written: &[Written]) {
 /// The plate reaches past the cells it was cut on, so a footprint derived from a
 /// cell count is not this one; the solid is the only thing that knows how big
 /// the body really is.
-fn footprint_mm(solid: &Solid) -> (f64, f64) {
-    #[cfg(feature = "occt")]
-    {
-        let bounds = solid.bounds().expect("a reported OCCT body has bounds");
-        return (bounds.max[0] - bounds.min[0], bounds.max[1] - bounds.min[1]);
-    }
-    #[cfg(not(feature = "occt"))]
-    {
-    assert!(
-        !solid.verts.is_empty(),
-        "a built piece with no vertices has no footprint to measure"
-    );
-    let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
-    let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
-    for v in &solid.verts {
-        min_x = min_x.min(v.point.x);
-        max_x = max_x.max(v.point.x);
-        min_y = min_y.min(v.point.y);
-        max_y = max_y.max(v.point.y);
-    }
-        (max_x - min_x, max_y - min_y)
-    }
+fn footprint_mm<K: MeshKernel>(solid: &K::Shape) -> (f64, f64) {
+    let bounds = K::bounds(solid).expect("a reported body has bounds");
+    (bounds.max[0] - bounds.min[0], bounds.max[1] - bounds.min[1])
 }
 
 /// Everything worth a second look: rounding that did not land, objects that do
@@ -941,7 +921,7 @@ fn footprint_mm(solid: &Solid) -> (f64, f64) {
 ///
 /// An instance the packer could not place is **not** here: a run that cannot
 /// hold what it was given fails outright, before anything is built.
-fn warnings(run: &Run) {
+fn warnings<K: MeshKernel>(run: &Run<K>) {
     let mut lines: Vec<String> = Vec::new();
     let depth = run.spec.cavity_depth();
     for object in &run.spec.objects {
@@ -969,7 +949,7 @@ fn warnings(run: &Run) {
                 mm(depth)
             ));
         }
-        let (width, insert_depth) = footprint_mm(&insert.solid);
+        let (width, insert_depth) = footprint_mm::<K>(&insert.solid);
         if !run.spec.printer.bed_fit_mm(width, insert_depth).fits {
             lines.push(format!(
                 "{} measures {} x {} mm and does not fit the bed -- an insert is printed whole \
@@ -988,7 +968,7 @@ fn warnings(run: &Run) {
         ));
     }
     for piece in &run.baseplate {
-        let (width, depth) = footprint_mm(&piece.solid);
+        let (width, depth) = footprint_mm::<K>(&piece.solid);
         if !run.spec.printer.bed_fit_mm(width, depth).fits {
             lines.push(format!(
                 "{} measures {} x {} mm and does not fit the bed -- no plan for the plate both \
