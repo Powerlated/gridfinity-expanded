@@ -29,6 +29,35 @@ both_kernels! {
 }
 ```
 
+### And the two must build the *same* body
+
+`both_kernels!` runs the same assertions against each backend separately. That
+cannot catch the two of them building **different** bodies that each satisfy
+those assertions — a wall in the wrong place, a recess the wrong depth. So a
+fixture that exercises new geometry also belongs in
+`crates/gridfinity-model-backends/tests/kernels_agree.rs`, which builds it both
+ways and compares the results:
+
+```rust
+assert_params_agree("a divided bin", &params);
+assert_subbin_agree("a sub-bin insert", &spec);
+```
+
+The comparison is `gridfinity_model_backends::agree`. It compares **built
+geometry** through the neutral `FeatureKernel` queries — extent, enclosed
+volume, and the division into printable shells. It deliberately does not
+tessellate: a mesh is one backend's rendering of a body, and two tessellators
+meeting the same deflection are entitled to different triangulations of the
+same surface, so comparing meshes would measure the tessellators instead.
+
+Epsilons live on the constants in that module, each with the measurement that
+set it. Note especially why the volume tolerance carries a fixed term: OCCT
+integrates volume exactly, while `gridfinity-brep` sums it over an *inscribed*
+tessellation and so reads low by an amount set by how much filleted edge the
+body carries rather than by how big it is. Read those doc comments before
+touching a number — and prefer making a kernel measure better over widening a
+tolerance.
+
 ### Do not make it go green
 
 A kernel that is linked and disagrees **must fail out loud**. When a test fails

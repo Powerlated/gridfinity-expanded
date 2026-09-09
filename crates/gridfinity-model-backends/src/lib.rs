@@ -17,6 +17,8 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+pub mod agree;
+
 use gridfinity_model::ModelError;
 use gridfinity_model::kernel::{Boolean, Bounds, FeatureKernel, FilletEdge, Profile};
 use gridfinity_sketch::sketch::Seg;
