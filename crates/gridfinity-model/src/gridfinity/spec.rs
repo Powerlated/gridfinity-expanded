@@ -63,7 +63,14 @@ pub(super) const PEG_R_MID: f64 = 1.6;
 
 pub(super) const PEG_TANGENT: f64 = HALF_TOL + OUTER_R;
 
+/// How far a reentrant corner's fillet is allowed to overhang the pitch corner
+/// into the empty cell beyond, in millimetres, and so how much of that cell
+/// `carve_to_cells` reserves. The arc reaches `OUTER_R - HALF_TOL` past each
+/// pitch line, and the assertion below holds the two to that relation, so
+/// `author_outer_loop` needs no run-time check.
 pub(super) const REENTRANT_FILLET_OVERHANG: f64 = 8.0;
+
+const _: () = assert!(OUTER_R - HALF_TOL <= REENTRANT_FILLET_OVERHANG);
 
 /// The smallest pitch a cell can be built at: below it the standard's own peg
 /// profile does not close.
@@ -102,11 +109,6 @@ pub const MIN_FASTENER_GRID_PITCH: f64 = 2.0 * (FASTENER_EDGE_INSET + MAGNET_RAD
 /// at `GRID_PITCH`.
 pub(super) fn fastener_inset(pitch: f64) -> f64 {
     assert_buildable_pitch(pitch);
-    assert!(
-        pitch > MIN_FASTENER_GRID_PITCH,
-        "a {pitch} mm cell puts its fastener bores {} mm from its centre, inside the \n         {MAGNET_RADIUS} mm bore itself -- a cell carries fasteners only above \n         {MIN_FASTENER_GRID_PITCH} mm",
-        pitch / 2.0 - FASTENER_EDGE_INSET
-    );
     pitch / 2.0 - FASTENER_EDGE_INSET
 }
 
@@ -145,19 +147,14 @@ pub(super) const MIN_USEFUL_BLEND: f64 = 0.01;
 
 /// The smallest corner radius worth rounding a rectangular quad by, in
 /// millimetres -- an inner wall's end or a peg profile's corner. Below it the
-/// arc is shorter than the weld quantum and the quad is emitted square.
+/// arc is shorter than the shortest run worth emitting and the quad is
+/// emitted square.
 pub(super) const MIN_QUAD_ROUND: f64 = 0.02;
 
 /// How far apart two of a rounded quad's tangent points must be for the run
 /// between them to be a segment rather than a coincidence, in millimetres. At
 /// or under it the two arcs meet and no straight piece stands between them.
 pub(super) const MIN_STRAIGHT_RUN: f64 = 1e-4;
-
-/// How near two insets must be to be the same inset, in millimetres. Insets are
-/// composed from `HALF_TOL`, a wall thickness and a divider half-thickness, so
-/// two that should agree agree to a few ulps and two that should not differ by
-/// at least `MIN_WALL / 2`.
-pub(super) const INSET_SAME: f64 = 1e-6;
 
 /// The magnitude that separates a turn from a straight run in the cross product
 /// of two unit *axis-aligned* directions, which is exactly 0, +1 or -1. Half way
@@ -167,11 +164,6 @@ pub(super) const TURN_SIGN: f64 = 0.5;
 /// How much of the cavity's depth a sloped floor must leave below the rim, in
 /// millimetres, so the high end of the ramp still stands inside the bin.
 pub(super) const SLOPE_RIM_HEADROOM: f64 = 0.5;
-
-/// How far above the sloped floor beneath it an island's own top must stand to
-/// be a top at all, in millimetres. Closer than this the ramp has already risen
-/// past the island and the island is capped at the rim instead.
-pub(super) const SLOPE_ISLAND_HEADROOM: f64 = 0.2;
 
 /// The smallest slope run, in millimetres, over which a gradient is meaningful.
 /// Below it the piece has no extent along the uphill direction and the floor is
@@ -186,7 +178,6 @@ pub(super) const OPEN_CORNER_CLEARANCE: f64 = 0.35;
 /// The shortest a partial-height inner wall is built, in millimetres. A wall the
 /// user set to nothing still has to be a solid with a top face for the ramp to
 /// blend against; below this it is a sliver no chain can run out along.
-pub(super) const MIN_PARTIAL_WALL_HEIGHT: f64 = 0.5;
 
 /// The steepest floor slope the model builds, as a gradient rather than an
 /// angle. Past this the ramp is nearer a wall than a floor and the tilted plane
@@ -264,8 +255,9 @@ pub(super) fn buildable_wall_thickness(want: f64, openish: bool, sloped: bool) -
 /// corners are square (`rc <= MIN_ROUNDED_CORNER`), since a blend rolling into a
 /// sharp corner has no arc to turn. Otherwise the request, held below the rim by
 /// `FILLET_DEPTH_HEADROOM` and inside the corner by `FILLET_CORNER_HEADROOM`.
-/// The result is a radius the compartment's *depth and corners* admit; whether
-/// its width admits it is `max_inward_radius`'s question, asked per loop later.
+/// The result is a radius the compartment's *depth and corners* admit. Whether
+/// a particular cavity loop is also wide enough for it is settled when that
+/// loop is shaped, not here.
 ///
 /// Public because it is also what a *caller* laying compartments out has to
 /// reserve: the blend takes this much floor away from every wall, so an object
@@ -287,10 +279,3 @@ pub fn buildable_floor_fillet(want: f64, cavity_depth: f64, rc: f64, sloped: boo
     );
     fr.max(0.0)
 }
-
-/// How far, in radians, a point's angle about a circle's centre may sit outside
-/// an arc's stored range and still be a point of it -- and, equally, how near
-/// two cut angles must be to be one cut. At the profile's `OUTER_R` this is
-/// 3.8e-4 mm of arc, comfortably inside `COINCIDENT` so the angular and positional
-/// tests agree about which points coincide.
-pub(super) const ARC_ENDPOINT_ANGLE: f64 = 1e-4;

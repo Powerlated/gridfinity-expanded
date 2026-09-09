@@ -1,5 +1,6 @@
 //! Open-top inserts for fitted compartments, built through kernel-neutral features.
 
+use crate::error::{ModelError, Stage, Staged};
 use gridfinity_sketch::round::MIN_ARC_R;
 use gridfinity_sketch::sketch::{Seg, Sketch, ccw_segs};
 
@@ -183,43 +184,61 @@ pub fn buildable_interior_corner(want: f64, interior_width: f64, interior_depth:
 /// caller asked for -- an interior wider than the box around it, a chamfer no
 /// corner can turn -- and the `optimize` command turns them into a named error
 /// against the object that asked.
-fn check(spec: &SubbinSpec) -> Result<(), String> {
+fn check(spec: &SubbinSpec) -> Result<(), ModelError> {
+    let refuse = |detail: String| ModelError::new(Stage::InvalidSubbin, "the insert spec", detail);
+    let values = [
+        spec.x,
+        spec.y,
+        spec.z,
+        spec.outer_width,
+        spec.outer_depth,
+        spec.interior_width,
+        spec.interior_depth,
+        spec.interior_height,
+        spec.floor,
+        spec.corner_r,
+        spec.interior_corner_r,
+        spec.chamfer,
+    ];
+    if !values.into_iter().all(f64::is_finite) {
+        return Err(refuse("every insert dimension must be finite".into()));
+    }
     let (wall_x, wall_y) = spec.walls();
     for (axis, outer, interior, wall) in [
         ("width", spec.outer_width, spec.interior_width, wall_x),
         ("depth", spec.outer_depth, spec.interior_depth, wall_y),
     ] {
         if interior <= 0.0 || outer <= 0.0 {
-            return Err(format!(
+            return Err(refuse(format!(
                 "an insert of {outer} x {interior} mm in {axis} is not a box"
-            ));
+            )));
         }
         if wall <= 0.0 {
-            return Err(format!(
+            return Err(refuse(format!(
                 "an insert whose interior is {interior} mm across a {outer} mm outer box has no \
                  {axis} wall left"
-            ));
+            )));
         }
         if outer - 2.0 * spec.corner_r < MIN_STRAIGHT_RUN {
-            return Err(format!(
+            return Err(refuse(format!(
                 "an insert {outer} mm in {axis} cannot turn two {} mm corners and keep a \
                  straight run between them",
                 spec.corner_r
-            ));
+            )));
         }
     }
     check_corners(spec, wall_x.min(wall_y))?;
     if spec.interior_height <= 0.0 || spec.floor <= 0.0 {
-        return Err(format!(
+        return Err(refuse(format!(
             "an insert {} mm deep inside on a {} mm floor holds nothing",
             spec.interior_height, spec.floor
-        ));
+        )));
     }
     if spec.chamfer < 0.0 || spec.chamfer > spec.floor {
-        return Err(format!(
+        return Err(refuse(format!(
             "an insert's {} mm bottom chamfer stands in its floor, which is {} mm thick",
             spec.chamfer, spec.floor
-        ));
+        )));
     }
     Ok(())
 }
@@ -232,7 +251,8 @@ fn check(spec: &SubbinSpec) -> Result<(), String> {
 /// arcs sit on one centre, which is `corner_r - interior_corner_r == wall`. A
 /// clamped interior radius leaves the corner *thicker*, which is why this is
 /// one-sided.
-fn check_corners(spec: &SubbinSpec, thinnest: f64) -> Result<(), String> {
+fn check_corners(spec: &SubbinSpec, thinnest: f64) -> Result<(), ModelError> {
+    let refuse = |detail: String| ModelError::new(Stage::InvalidSubbin, "the insert spec", detail);
     assert!(
         thinnest > 0.0,
         "a corner is checked against {thinnest} mm walls, which is not a wall"
@@ -241,29 +261,29 @@ fn check_corners(spec: &SubbinSpec, thinnest: f64) -> Result<(), String> {
         || spec.interior_width.min(spec.interior_depth) - 2.0 * spec.interior_corner_r
             < MIN_STRAIGHT_RUN
     {
-        return Err(format!(
+        return Err(refuse(format!(
             "an interior of {} x {} mm cannot turn two {} mm corners and keep a straight run \
              between them",
             spec.interior_width, spec.interior_depth, spec.interior_corner_r
-        ));
+        )));
     }
     if spec.interior_corner_r > 0.0 && spec.corner_r - spec.interior_corner_r < thinnest - 1e-9 {
-        return Err(format!(
+        return Err(refuse(format!(
             "an insert rounded {} mm outside and {} mm inside has a {} mm corner wall against \
              {thinnest} mm runs, so its walls are not a constant width",
             spec.corner_r,
             spec.interior_corner_r,
             spec.corner_r - spec.interior_corner_r
-        ));
+        )));
     }
     if spec.chamfer > 0.0 && spec.corner_r - spec.chamfer < MIN_ARC_R {
-        return Err(format!(
+        return Err(refuse(format!(
             "an insert chamfered by {} mm needs an outer corner of more than {} mm to turn at \
              its base, but has {}",
             spec.chamfer,
             spec.chamfer + MIN_ARC_R,
             spec.corner_r
-        ));
+        )));
     }
     Ok(())
 }
@@ -272,8 +292,8 @@ fn check_corners(spec: &SubbinSpec, thinnest: f64) -> Result<(), String> {
 /// The result occupies the specified box and contains one positive material shell.
 pub fn build_subbin_features<K: crate::kernel::FeatureKernel>(
     spec: &SubbinSpec,
-) -> Result<K::Shape, String> {
-    use crate::kernel::{Boolean, KernelShape};
+) -> Result<K::Shape, ModelError> {
+    use crate::kernel::Boolean;
     check(spec)?;
     let outer = vec![outer_profile(spec, 0.0)];
     let body = if spec.chamfer > 0.0 {
@@ -284,109 +304,48 @@ pub fn build_subbin_features<K: crate::kernel::FeatureKernel>(
         ])
     } else {
         K::prism(&outer, spec.z, spec.height())
-    }?;
+    }
+    .staged(Stage::Extrude, "an insert body")?;
     let void = K::prism(
         &vec![interior_profile(spec)],
         spec.z + spec.floor,
         spec.interior_height,
-    )?;
-    let body = K::boolean(&body, &void, Boolean::Cut)?;
-    assert!(body.is_valid()?, "an insert must be a valid closed body");
-    let volumes = K::shell_volumes(&body)?;
-    assert!(
-        volumes.len() == 1 && volumes[0] > 0.0,
-        "an insert must contain exactly one positive material shell: {volumes:?}"
-    );
-    let bounds = K::bounds(&body)?;
+    )
+    .staged(Stage::Extrude, "an insert interior")?;
+    let body = K::boolean(&body, &void, Boolean::Cut)
+        .staged(Stage::Boolean, "an insert hollowed by its interior")?;
+    let invalid =
+        |detail: String| ModelError::new(Stage::Validation, "the finished insert", detail);
+    if !K::is_valid(&body).staged(Stage::Validation, "the finished insert")? {
+        return Err(invalid(format!("{} built an invalid body", K::NAME)));
+    }
+    let volumes = K::shell_volumes(&body).staged(Stage::Validation, "the finished insert")?;
+    if volumes.len() != 1 || volumes[0] <= 0.0 {
+        return Err(invalid(format!(
+            "an insert must contain exactly one positive material shell: {volumes:?}"
+        )));
+    }
+    let bounds = K::bounds(&body).staged(Stage::Validation, "the finished insert")?;
     let expected_min = [spec.x, spec.y, spec.z];
     let expected_max = [
         spec.x + spec.outer_width,
         spec.y + spec.outer_depth,
         spec.top(),
     ];
-    assert!(
-        (0..3).all(|i| (bounds.min[i] - expected_min[i]).abs() < 1e-5
-            && (bounds.max[i] - expected_max[i]).abs() < 1e-5),
-        "insert bounds {bounds:?} must equal the specified box"
-    );
+    if !(0..3).all(|i| {
+        (bounds.min[i] - expected_min[i]).abs() < 1e-5
+            && (bounds.max[i] - expected_max[i]).abs() < 1e-5
+    }) {
+        return Err(invalid(format!(
+            "insert bounds {bounds:?} do not equal the specified box"
+        )));
+    }
     Ok(body)
 }
 
-/// Builds the specified insert using OCCT features.
-pub fn build_subbin_occt(spec: &SubbinSpec) -> Result<gridfinity_occt::Shape, String> {
-    build_subbin_features::<crate::kernel::OcctFeatures>(spec)
-}
-
-/// Builds the specified insert using the selected production backend.
-pub fn build_subbin(spec: &SubbinSpec) -> Result<crate::Solid, String> {
-    #[cfg(feature = "occt")]
-    {
-        build_subbin_occt(spec)
-    }
-    #[cfg(not(feature = "occt"))]
-    {
-        build_subbin_features::<crate::kernel::AnalyticFeatures>(spec)
-    }
-}
-#[cfg(all(test, feature = "occt"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn native_insert_is_valid_and_hollow() {
-        let spec = SubbinSpec {
-            x: 1.0,
-            y: 2.0,
-            z: 3.0,
-            outer_width: 30.0,
-            outer_depth: 24.0,
-            interior_width: 26.0,
-            interior_depth: 20.0,
-            interior_height: 12.0,
-            floor: 2.0,
-            corner_r: 3.0,
-            interior_corner_r: 1.0,
-            chamfer: 1.0,
-        };
-        let body = build_subbin_occt(&spec).expect("native insert");
-        assert!(
-            body.is_valid().expect("validity"),
-            "an OCCT insert must be valid"
-        );
-        assert_eq!(
-            body.shell_volumes().expect("shells").len(),
-            1,
-            "an OCCT insert must contain one material shell"
-        );
-        let b = body.bounds().expect("bounds");
-        assert!(
-            (b.min[2] - spec.z).abs() < 1e-5 && (b.max[2] - spec.top()).abs() < 1e-5,
-            "an OCCT insert must occupy its stated vertical extent"
-        );
-    }
-}
-
-#[cfg(test)]
-#[cfg(not(feature = "occt"))]
-mod analytic_tests {
-    use super::*;
-    use gridfinity_sketch::math::Vec3;
-
-    fn spec() -> SubbinSpec {
-        SubbinSpec {
-            x: 10.0,
-            y: 20.0,
-            z: 8.2,
-            outer_width: 47.4,
-            outer_depth: 126.4,
-            interior_width: 45.0,
-            interior_depth: 124.0,
-            interior_height: 30.0,
-            floor: 2.48,
-            corner_r: 2.58,
-            interior_corner_r: 2.58 - 1.2,
-            chamfer: 2.48,
-        }
-    }
 
     /// The chamfer's whole reason for existing: at every height it spans, a 45
     /// degree chamfer of leg `fr` stands further in than the concave blend of
@@ -400,8 +359,7 @@ mod analytic_tests {
             let blend = blend_inset(fr, z);
             assert!(
                 chamfer >= blend - 1e-12,
-                "at {z} mm above the floor a chamfer stands {chamfer} mm in and the blend \
-                 {blend} mm, so the insert would meet it"
+                "at {z} mm above the floor a chamfer stands {chamfer} mm in and the blend                  {blend} mm, so the insert would meet it"
             );
         }
         assert_eq!(
@@ -415,138 +373,10 @@ mod analytic_tests {
         );
     }
 
-    /// A built insert is sound and stands in the box it stated. `build_subbin`
-    /// asserts both itself, so this is the fixture that exercises them.
+    /// A stated interior radius is clamped to what the interior can turn, and a
+    /// radius below the shortest arc worth building is a square corner.
     #[test]
-    fn an_insert_is_a_sound_body_in_the_box_it_states() {
-        let built = build_subbin(&spec())
-            .expect("the fixture is a buildable insert")
-            .into_solid();
-        assert_eq!(
-            built.shells().len(),
-            1,
-            "an insert is one shell, which is what makes it one printable part"
-        );
-    }
-
-    /// The interior measures exactly the box it states: its corners are rounded
-    /// *within* that box, and its floor is a plane, so an object is held at its
-    /// stated size at every height and sinks into nothing.
-    #[test]
-    fn the_interior_is_the_box_it_states_with_rounded_corners_inside_it() {
-        use gridfinity_brep::geom::Surface;
-        let s = spec();
-        let built = build_subbin(&s)
-            .expect("the fixture is a buildable insert")
-            .into_solid();
-        let floor_z = s.z + s.floor;
-        let inside = |p: Vec3| {
-            p.z >= floor_z - 1e-9
-                && p.x >= s.x + s.walls().0 - 1e-9
-                && p.x <= s.x + s.outer_width - s.walls().0 + 1e-9
-                && p.y >= s.y + s.walls().1 - 1e-9
-                && p.y <= s.y + s.outer_depth - s.walls().1 + 1e-9
-        };
-        let (mut planes, mut arcs) = (0, 0);
-        let mut reach = (f64::INFINITY, f64::NEG_INFINITY);
-        for fid in 0..built.faces.len() {
-            let pts: Vec<Vec3> = built
-                .outer_edges(fid)
-                .iter()
-                .map(|&(e, _)| built.verts[built.edges[e].v0].point)
-                .collect();
-            if !pts.iter().all(|p| inside(*p)) {
-                continue;
-            }
-            match built.faces[fid].surface {
-                Surface::Plane { .. } => planes += 1,
-                Surface::Cylinder { radius, .. } => {
-                    assert!(
-                        (radius - s.interior_corner_r).abs() < 1e-9,
-                        "an interior corner is rounded to {radius} mm, not the {} mm stated",
-                        s.interior_corner_r
-                    );
-                    arcs += 1;
-                }
-                other => panic!("an interior face is a {other:?}, not a wall or a corner"),
-            }
-            for p in &pts {
-                reach = (reach.0.min(p.x), reach.1.max(p.x));
-            }
-        }
-        assert_eq!(
-            (planes, arcs),
-            (5, 4),
-            "the interior is a floor, four walls and four corner arcs"
-        );
-        let want = (s.x + s.walls().0, s.x + s.outer_width - s.walls().0);
-        assert!(
-            (reach.0 - want.0).abs() < 1e-9 && (reach.1 - want.1).abs() < 1e-9,
-            "the rounded interior measures {reach:?} across, not the {want:?} it states"
-        );
-    }
-
-    /// The walls are a **constant width**, corners included: every interior
-    /// corner cylinder is coaxial with an outer one and smaller by exactly the
-    /// wall thickness.
-    ///
-    /// That is the whole content of `interior_corner_r = corner_r - wall`, and
-    /// it is what a Gridfinity bin does *not* do -- its cavity radius is stated
-    /// independently of its outline, so the material at its corners is whatever
-    /// the two radii leave. Read off the built solid rather than the spec, so it
-    /// is the geometry that is checked and not the arithmetic that produced it.
-    #[test]
-    fn the_walls_are_one_thickness_all_the_way_round_the_corners() {
-        use gridfinity_brep::geom::Surface;
-        let s = spec();
-        let built = build_subbin(&s)
-            .expect("the fixture is a buildable insert")
-            .into_solid();
-        let mut axes: Vec<(Vec3, f64)> = Vec::new();
-        for face in &built.faces {
-            if let Surface::Cylinder { base, radius, .. } = face.surface {
-                axes.push((base, radius));
-            }
-        }
-        let (wall, _) = s.walls();
-        let mut paired = 0;
-        for (centre, radius) in &axes {
-            if (*radius - s.corner_r).abs() > 1e-9 {
-                continue;
-            }
-            let inner = axes
-                .iter()
-                .find(|(c, r)| {
-                    (c.x - centre.x).abs() < 1e-9
-                        && (c.y - centre.y).abs() < 1e-9
-                        && (*r - s.interior_corner_r).abs() < 1e-9
-                })
-                .unwrap_or_else(|| {
-                    panic!(
-                        "the outer corner at ({}, {}) has no interior corner on its own axis, so \
-                         the wall there is not the {wall} mm it is everywhere else",
-                        centre.x, centre.y
-                    )
-                });
-            assert!(
-                (radius - inner.1 - wall).abs() < 1e-9,
-                "a corner stands {} mm of material against {wall} mm runs",
-                radius - inner.1
-            );
-            paired += 1;
-        }
-        assert_eq!(paired, 4, "an insert turns four corners");
-    }
-
-    /// A square-cornered interior is still buildable, and is what a run asking
-    /// for no rounding gets.
-    #[test]
-    fn an_interior_may_be_left_square() {
-        let s = SubbinSpec {
-            interior_corner_r: 0.0,
-            ..spec()
-        };
-        build_subbin(&s).expect("a square interior is an interior");
+    fn an_interior_corner_is_clamped_to_what_the_interior_can_turn() {
         assert_eq!(
             buildable_interior_corner(2.5, 8.0, 40.0),
             2.0,
@@ -557,36 +387,5 @@ mod analytic_tests {
             0.0,
             "a radius below the shortest arc worth building is a square corner"
         );
-    }
-
-    /// An insert whose compartment has no floor blend builds the same body with
-    /// no chamfer at all.
-    #[test]
-    fn an_unchamfered_insert_builds() {
-        let s = SubbinSpec {
-            chamfer: 0.0,
-            floor: 1.2,
-            ..spec()
-        };
-        build_subbin(&s).expect("an insert with no chamfer is still an insert");
-    }
-
-    /// Every refusal is a statement about what was asked for, so each names the
-    /// part of the spec at fault rather than failing inside the builder.
-    #[test]
-    fn a_spec_that_describes_no_insert_is_refused() {
-        let thin = SubbinSpec {
-            interior_width: 47.4,
-            ..spec()
-        };
-        let err = build_subbin(&thin).expect_err("an interior as wide as its box has no wall");
-        assert!(err.contains("width wall"), "{err}");
-
-        let deep = SubbinSpec {
-            chamfer: 4.0,
-            ..spec()
-        };
-        let err = build_subbin(&deep).expect_err("a chamfer taller than the floor eats the wall");
-        assert!(err.contains("chamfer"), "{err}");
     }
 }

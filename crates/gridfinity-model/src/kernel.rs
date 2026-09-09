@@ -1,417 +1,113 @@
-//! A common model-backend boundary for the analytic and OCCT kernels.
+//! The construction vocabulary a Gridfinity body is stated in.
+//!
+//! A bin, a baseplate and a sub-bin insert are each built from **five**
+//! operations and nothing else:
+//!
+//! 1. **Profile** -- planning a closed two-dimensional region: one outer loop
+//!    of lines and arcs followed by its holes. Profiles are the only geometry
+//!    this crate authors itself, and [`Profile`] is the whole of that type.
+//! 2. **Extrude** -- [`FeatureKernel::prism`], a profile swept straight up.
+//! 3. **Loft** -- [`FeatureKernel::loft`], a stack of profiles at stated
+//!    heights blended into one body. The peg's three rings and the insert's
+//!    base chamfer are the only lofts the model asks for.
+//! 4. **Boolean** -- [`FeatureKernel::boolean`], a cut, fuse or common between
+//!    two bodies. A sloped floor is one of these too: a cut whose tool is a
+//!    half space rather than a built body, which is why
+//!    [`FeatureKernel::cut_half_space`] is a member of this operation and not a
+//!    sixth one. Its origin and normal are the tool.
+//! 5. **Fillet** -- [`FeatureKernel::fillet`], edges named by midpoint blended
+//!    to a radius. The model never asks a backend which edges exist; it names
+//!    the ones its own planning put there.
+//!
+//! Everything else on the trait -- [`FeatureKernel::bounds`],
+//! [`FeatureKernel::volume`], [`FeatureKernel::shell_volumes`],
+//! [`FeatureKernel::is_valid`] -- is a **read-only query**. Queries build
+//! nothing; they are how the model checks that what it asked for is what it
+//! got, and how it refuses when it is not.
+//!
+//! Concrete topology is absent by construction: a backend owns an opaque
+//! [`FeatureKernel::Shape`] and this crate never looks inside one. That is what
+//! keeps `gridfinity-model` free of any kernel dependency; the implementations
+//! live in `gridfinity-model-backends`.
 
-use crate::gridfinity::Params;
 use gridfinity_sketch::sketch::Seg;
 
+/// A closed planar region: one outer loop, then one loop per hole.
 pub type Profile = Vec<Vec<Seg>>;
 
+/// Which boolean to take between two bodies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Boolean {
+    /// Object minus tool.
     Cut,
+    /// Object joined with tool.
     Fuse,
+    /// What the two bodies share.
     Common,
 }
 
+/// One edge to blend, named by a point on it rather than by a topological id.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FilletEdge {
+    /// A point on the edge, in millimetres.
     pub midpoint: [f64; 3],
+    /// The rolling-ball radius, in millimetres.
     pub radius: f64,
 }
 
+/// A body's axis-aligned bounding box, in millimetres.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Bounds {
+    /// The low corner.
     pub min: [f64; 3],
+    /// The high corner.
     pub max: [f64; 3],
 }
 
-/// Onshape-like feature vocabulary available to the parametric model. Concrete
-/// topology is absent by construction: each backend owns an opaque shape.
-pub trait FeatureKernel {
-    type Shape: KernelShape;
-
-    const NAME: &'static str;
-
-    fn prism(profile: &Profile, z: f64, dz: f64) -> Result<Self::Shape, String>;
-    fn loft(sections: &[(Profile, f64)]) -> Result<Self::Shape, String>;
-    fn boolean(
-        object: &Self::Shape,
-        tool: &Self::Shape,
-        operation: Boolean,
-    ) -> Result<Self::Shape, String>;
-    fn cut_half_space(
-        shape: &Self::Shape,
-        origin: [f64; 3],
-        normal: [f64; 3],
-    ) -> Result<Self::Shape, String>;
-    fn fillet(
-        shape: &Self::Shape,
-        edges: &[FilletEdge],
-        tolerance: f64,
-    ) -> Result<Self::Shape, String>;
-    fn bounds(shape: &Self::Shape) -> Result<Bounds, String>;
-    fn volume(shape: &Self::Shape) -> Result<f64, String>;
-    fn shell_volumes(shape: &Self::Shape) -> Result<Vec<f64>, String>;
-    fn edge_midpoints(shape: &Self::Shape) -> Result<Vec<[f64; 3]>, String>;
-}
-
-pub enum AnalyticFeatures {}
-
-impl FeatureKernel for AnalyticFeatures {
-    type Shape = gridfinity_brep::Shape;
-    const NAME: &'static str = "analytic";
-
-    fn prism(profile: &Profile, z: f64, dz: f64) -> Result<Self::Shape, String> {
-        gridfinity_brep::Shape::prism(
-            &gridfinity_brep::occt_api::Profile {
-                loops: profile.clone(),
-            },
-            z,
-            dz,
-        )
-    }
-
-    fn loft(sections: &[(Profile, f64)]) -> Result<Self::Shape, String> {
-        let profiles: Vec<gridfinity_brep::occt_api::Profile> = sections
-            .iter()
-            .map(|(loops, _)| gridfinity_brep::occt_api::Profile {
-                loops: loops.clone(),
-            })
-            .collect();
-        let borrowed: Vec<(&gridfinity_brep::occt_api::Profile, f64)> = profiles
-            .iter()
-            .zip(sections)
-            .map(|(profile, (_, z))| (profile, *z))
-            .collect();
-        gridfinity_brep::Shape::loft(&borrowed)
-    }
-
-    fn boolean(
-        object: &Self::Shape,
-        tool: &Self::Shape,
-        operation: Boolean,
-    ) -> Result<Self::Shape, String> {
-        let operation = match operation {
-            Boolean::Cut => gridfinity_brep::occt_api::Boolean::Cut,
-            Boolean::Fuse => gridfinity_brep::occt_api::Boolean::Fuse,
-            Boolean::Common => gridfinity_brep::occt_api::Boolean::Common,
-        };
-        object.boolean(tool, operation)
-    }
-
-    fn cut_half_space(
-        shape: &Self::Shape,
-        origin: [f64; 3],
-        normal: [f64; 3],
-    ) -> Result<Self::Shape, String> {
-        shape.cut_half_space(origin, normal)
-    }
-    fn fillet(
-        shape: &Self::Shape,
-        edges: &[FilletEdge],
-        tolerance: f64,
-    ) -> Result<Self::Shape, String> {
-        let edges: Vec<_> = edges
-            .iter()
-            .map(|edge| gridfinity_brep::occt_api::FilletEdge {
-                midpoint: edge.midpoint,
-                radius: edge.radius,
-            })
-            .collect();
-        shape.fillet(&edges, tolerance)
-    }
-    fn bounds(shape: &Self::Shape) -> Result<Bounds, String> {
-        shape.bounds().map(|b| Bounds {
-            min: b.min,
-            max: b.max,
-        })
-    }
-    fn volume(shape: &Self::Shape) -> Result<f64, String> {
-        shape.volume()
-    }
-    fn shell_volumes(shape: &Self::Shape) -> Result<Vec<f64>, String> {
-        shape.shell_volumes()
-    }
-    fn edge_midpoints(shape: &Self::Shape) -> Result<Vec<[f64; 3]>, String> {
-        shape.edge_midpoints()
-    }
-}
-
-pub enum OcctFeatures {}
-
-impl FeatureKernel for OcctFeatures {
-    type Shape = gridfinity_occt::Shape;
-    const NAME: &'static str = "occt";
-
-    fn prism(profile: &Profile, z: f64, dz: f64) -> Result<Self::Shape, String> {
-        gridfinity_occt::Shape::prism(&occt_profile(profile), z, dz).map_err(|e| e.to_string())
-    }
-
-    fn loft(sections: &[(Profile, f64)]) -> Result<Self::Shape, String> {
-        let profiles: Vec<_> = sections.iter().map(|(p, _)| occt_profile(p)).collect();
-        let borrowed: Vec<_> = profiles
-            .iter()
-            .zip(sections)
-            .map(|(p, (_, z))| (p, *z))
-            .collect();
-        gridfinity_occt::Shape::loft(&borrowed).map_err(|e| e.to_string())
-    }
-
-    fn boolean(
-        object: &Self::Shape,
-        tool: &Self::Shape,
-        operation: Boolean,
-    ) -> Result<Self::Shape, String> {
-        let operation = match operation {
-            Boolean::Cut => gridfinity_occt::Boolean::Cut,
-            Boolean::Fuse => gridfinity_occt::Boolean::Fuse,
-            Boolean::Common => gridfinity_occt::Boolean::Common,
-        };
-        object.boolean(tool, operation).map_err(|e| e.to_string())
-    }
-
-    fn cut_half_space(
-        shape: &Self::Shape,
-        origin: [f64; 3],
-        normal: [f64; 3],
-    ) -> Result<Self::Shape, String> {
-        shape
-            .cut_half_space(origin, normal)
-            .map_err(|e| e.to_string())
-    }
-    fn fillet(
-        shape: &Self::Shape,
-        edges: &[FilletEdge],
-        tolerance: f64,
-    ) -> Result<Self::Shape, String> {
-        let edges: Vec<_> = edges
-            .iter()
-            .map(|e| gridfinity_occt::FilletEdge {
-                midpoint: e.midpoint,
-                radius: e.radius,
-            })
-            .collect();
-        shape.fillet(&edges, tolerance).map_err(|e| e.to_string())
-    }
-    fn bounds(shape: &Self::Shape) -> Result<Bounds, String> {
-        shape
-            .bounds()
-            .map(|b| Bounds {
-                min: b.min,
-                max: b.max,
-            })
-            .map_err(|e| e.to_string())
-    }
-    fn volume(shape: &Self::Shape) -> Result<f64, String> {
-        shape.volume().map_err(|e| e.to_string())
-    }
-    fn shell_volumes(shape: &Self::Shape) -> Result<Vec<f64>, String> {
-        shape.shell_volumes().map_err(|e| e.to_string())
-    }
-    fn edge_midpoints(shape: &Self::Shape) -> Result<Vec<[f64; 3]>, String> {
-        shape.edge_midpoints().map_err(|e| e.to_string())
-    }
-}
-
-fn occt_profile(profile: &Profile) -> gridfinity_occt::Profile {
-    gridfinity_occt::Profile {
-        loops: profile
-            .iter()
-            .map(|one| {
-                one.iter()
-                    .map(|seg| match *seg {
-                        Seg::Line { a, b } => gridfinity_occt::Seg::Line {
-                            a: [a.x, a.y],
-                            b: [b.x, b.y],
-                        },
-                        Seg::Arc {
-                            a,
-                            b,
-                            center,
-                            radius,
-                            a0,
-                            a1,
-                        } => gridfinity_occt::Seg::Arc {
-                            a: [a.x, a.y],
-                            b: [b.x, b.y],
-                            center: [center.x, center.y],
-                            radius,
-                            a0,
-                            a1,
-                        },
-                    })
-                    .collect()
-            })
-            .collect(),
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MeshStats {
-    pub vertices: usize,
-    pub triangles: usize,
-}
-
-/// Kernel-neutral behavior of a completed body. Like OCCT's `TopoDS_Shape`,
-/// this boundary keeps topology opaque after construction.
-pub trait KernelShape {
-    fn is_valid(&self) -> Result<bool, String>;
-    fn mesh_stats(&self, deflection: f64) -> Result<MeshStats, String>;
-}
-
-/// The complete Gridfinity workload implemented by a CAD kernel.
+/// The five operations and four queries a parametric Gridfinity body is built
+/// from. See the module documentation for what each one means.
 ///
-/// Keeping the solid as an associated type makes callers statically generic:
-/// benchmark loops have no enum dispatch and each kernel retains its native
-/// topology representation.
-pub trait Kernel {
-    type Solid: KernelShape;
+/// Errors are the backend's own text. `gridfinity-model` wraps them in a
+/// [`crate::ModelError`] naming the step that refused, so a caller never has to
+/// read backend prose to tell a bad `Params` from a kernel failure.
+pub trait FeatureKernel {
+    /// The backend's opaque body. This crate never inspects one.
+    type Shape;
 
+    /// This backend's name, as it reads in an error message.
     const NAME: &'static str;
 
-    fn build(params: &Params) -> Result<Self::Solid, String>;
-}
+    /// **Extrude**: `profile` swept from `z` through `dz`.
+    fn prism(profile: &Profile, z: f64, dz: f64) -> Result<Self::Shape, String>;
+    /// **Loft**: the sections blended in the order given, each at its height.
+    fn loft(sections: &[(Profile, f64)]) -> Result<Self::Shape, String>;
+    /// **Boolean**: `object` against `tool`.
+    fn boolean(
+        object: &Self::Shape,
+        tool: &Self::Shape,
+        operation: Boolean,
+    ) -> Result<Self::Shape, String>;
+    /// **Boolean** against an implicit tool: cut away the side of the plane
+    /// through `origin` that `normal` points to.
+    fn cut_half_space(
+        shape: &Self::Shape,
+        origin: [f64; 3],
+        normal: [f64; 3],
+    ) -> Result<Self::Shape, String>;
+    /// **Fillet**: blend each named edge to its radius, matching an edge to a
+    /// request within `tolerance`.
+    fn fillet(
+        shape: &Self::Shape,
+        edges: &[FilletEdge],
+        tolerance: f64,
+    ) -> Result<Self::Shape, String>;
 
-pub enum Legacy {}
-
-impl Kernel for Legacy {
-    type Solid = gridfinity_brep::Shape;
-
-    const NAME: &'static str = "analytic-brep";
-
-    fn build(params: &Params) -> Result<Self::Solid, String> {
-        crate::gridfinity::try_build_features::<AnalyticFeatures>(params)
-    }
-}
-
-pub enum Occt {}
-
-impl Kernel for Occt {
-    type Solid = gridfinity_occt::Shape;
-
-    const NAME: &'static str = "occt";
-
-    fn build(params: &Params) -> Result<Self::Solid, String> {
-        crate::gridfinity::try_build_occt(params)
-    }
-}
-
-impl KernelShape for gridfinity_brep::Shape {
-    fn is_valid(&self) -> Result<bool, String> {
-        self.is_valid()
-    }
-
-    fn mesh_stats(&self, deflection: f64) -> Result<MeshStats, String> {
-        let mesh = self.tessellate(deflection)?;
-        Ok(MeshStats {
-            vertices: mesh.positions.len(),
-            triangles: mesh.indices.len() / 3,
-        })
-    }
-}
-
-impl KernelShape for gridfinity_occt::Shape {
-    fn is_valid(&self) -> Result<bool, String> {
-        self.is_valid().map_err(|error| error.to_string())
-    }
-
-    fn mesh_stats(&self, deflection: f64) -> Result<MeshStats, String> {
-        let mesh = self
-            .tessellate(deflection)
-            .map_err(|error| error.to_string())?;
-        Ok(MeshStats {
-            vertices: mesh.positions.len(),
-            triangles: mesh.indices.len() / 3,
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct BenchResult {
-    pub kernel: &'static str,
-    pub builds: u32,
-    pub build_time: std::time::Duration,
-    pub tessellation_time: std::time::Duration,
-    pub mesh: MeshStats,
-}
-
-/// Times identical parameters through a statically selected kernel backend.
-pub fn benchmark<K: Kernel>(params: &Params, builds: u32) -> Result<BenchResult, String> {
-    if builds == 0 {
-        return Err("benchmark repetition count must be positive".to_string());
-    }
-    let started = std::time::Instant::now();
-    let mut solid = None;
-    for _ in 0..builds {
-        solid = Some(std::hint::black_box(K::build(std::hint::black_box(
-            params,
-        ))?));
-    }
-    let build_time = started.elapsed();
-    let solid = solid.expect("a positive repetition count produced a solid");
-    if !solid.is_valid()? {
-        return Err(format!("{} built an invalid shape", K::NAME));
-    }
-    let started = std::time::Instant::now();
-    let mesh = std::hint::black_box(&solid).mesh_stats(0.08)?;
-    let tessellation_time = started.elapsed();
-    Ok(BenchResult {
-        kernel: K::NAME,
-        builds,
-        build_time,
-        tessellation_time,
-        mesh,
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn legacy_backend_runs_through_the_generic_boundary() {
-        let result = benchmark::<Legacy>(&Params::rect(1, 1), 1).expect("legacy benchmark");
-        assert!(result.mesh.triangles > 0);
-    }
-
-    #[test]
-    fn neutral_prism_operation_drives_the_analytic_adapter() {
-        use gridfinity_sketch::sketch::Sketch;
-        let profile = Sketch::rectangle(0.0, 0.0, 10.0, 8.0).loops;
-        let analytic = AnalyticFeatures::prism(&profile, 0.0, 3.0).expect("analytic prism");
-        assert!(analytic.is_valid().expect("analytic validity"));
-        assert!((AnalyticFeatures::volume(&analytic).expect("volume") - 240.0).abs() < 1e-8);
-    }
-
-    #[test]
-    fn analytic_features_build_a_default_bin() {
-        let body = crate::gridfinity::try_build_features::<AnalyticFeatures>(&Params::default())
-            .expect("feature-only analytic bin");
-        assert!(body.is_valid().expect("validity"));
-    }
-
-    #[test]
-    fn analytic_piece_features_conserve_a_split_bin() {
-        use crate::layout::{Axis, SplitLine};
-        let mut params = Params::rect(2, 1);
-        params.bins[0].split_lines.push(SplitLine {
-            axis: Axis::X,
-            index: 1,
-        });
-        let whole =
-            crate::gridfinity::try_build_features::<AnalyticFeatures>(&params).expect("whole bin");
-        let pieces = crate::gridfinity::try_build_pieces_features::<AnalyticFeatures>(&params)
-            .expect("split pieces");
-        assert_eq!(pieces.len(), 2, "one split produces two printable pieces");
-        let volume: f64 = pieces
-            .iter()
-            .map(|p| {
-                assert_eq!(p.solid.shell_count().expect("shell count"), 1);
-                p.solid.volume().expect("piece volume")
-            })
-            .sum();
-        assert!(
-            (volume - whole.volume().expect("whole volume")).abs() < 0.05,
-            "piece volumes conserve the finished bin"
-        );
-    }
+    /// Query: the body's bounding box.
+    fn bounds(shape: &Self::Shape) -> Result<Bounds, String>;
+    /// Query: the body's enclosed volume, in cubic millimetres.
+    fn volume(shape: &Self::Shape) -> Result<f64, String>;
+    /// Query: one signed volume per shell, positive for material.
+    fn shell_volumes(shape: &Self::Shape) -> Result<Vec<f64>, String>;
+    /// Query: whether the body is a sound solid.
+    fn is_valid(shape: &Self::Shape) -> Result<bool, String>;
 }

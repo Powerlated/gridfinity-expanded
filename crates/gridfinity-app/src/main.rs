@@ -46,7 +46,7 @@ use gridfinity_model::gridfinity::{self, LogicalBin, Mode, Params};
 use gridfinity_model::layout::{GridCell, SplitLine, partition_cells};
 use gridfinity_model::printers::{DEFAULT_PRINTER, PrinterProfile};
 #[cfg(not(feature = "occt"))]
-use gridfinity_model::subbin::build_subbin;
+use gridfinity_model_backends::build_subbin_analytic as build_subbin;
 use gridfinity_sketch::math::Vec3 as KernelVec3;
 use std::sync::{Arc, Mutex};
 use viewport::{Camera, CameraExt, Gpu, Quality, Renderer};
@@ -337,7 +337,9 @@ fn subbin_vertices(
             }),
         }
         #[cfg(feature = "occt")]
-        match catch(|| gridfinity_model::subbin::build_subbin_occt(&insert.spec)) {
+        match catch(|| {
+            gridfinity_model_backends::build_subbin_occt(&insert.spec).map_err(|e| e.to_string())
+        }) {
             Ok(shape) => match shaded_occt(&shape, SUBBIN_AMBER, false) {
                 Ok(mut verts) => {
                     displace(&mut verts, subbin_shift(insert, params, gaps));
@@ -534,9 +536,17 @@ pub(crate) fn catch<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, Strin
 
 #[cfg(feature = "occt")]
 fn build_scene_occt(p: &Params, gaps: bool) -> (Vec<f32>, Vec<BinError>) {
-    let pieces = match gridfinity_model::try_build_pieces_occt(p) {
+    let pieces = match gridfinity_model_backends::try_build_pieces_occt(p) {
         Ok(pieces) => pieces,
-        Err(msg) => return (Vec::new(), vec![BinError { bin: 0, msg }]),
+        Err(error) => {
+            return (
+                Vec::new(),
+                vec![BinError {
+                    bin: 0,
+                    msg: error.to_string(),
+                }],
+            );
+        }
     };
     let mut out = Vec::new();
     for piece in pieces {
@@ -802,12 +812,14 @@ impl App {
                 "GPU: {} ({:?}, driver {})",
                 adapter.name, adapter.backend, adapter.driver_info
             );
-            state.device.set_device_lost_callback(move |reason, message| {
-                eprintln!(
-                    "GPU device lost ({reason:?}) on {} ({:?}): {message}",
-                    adapter.name, adapter.backend
-                );
-            });
+            state
+                .device
+                .set_device_lost_callback(move |reason, message| {
+                    eprintln!(
+                        "GPU device lost ({reason:?}) on {} ({:?}): {message}",
+                        adapter.name, adapter.backend
+                    );
+                });
         }
         let gpu = Gpu {
             device: state.device.clone(),
@@ -949,7 +961,9 @@ impl App {
     fn config_report(&self) -> String {
         let mut out = self.params.rust_literal();
         out.push('\n');
-        match catch(|| gridfinity::try_build_occt(&self.params)) {
+        match catch(|| {
+            gridfinity_model_backends::try_build_occt(&self.params).map_err(|e| e.to_string())
+        }) {
             Ok(shape) => match shape.volume() {
                 Ok(volume) => out.push_str(&format!("// OCCT body volume: {volume:.3} mm^3\n")),
                 Err(error) => out.push_str(&format!("// OCCT volume query failed: {error}\n")),
@@ -1007,7 +1021,8 @@ impl App {
             #[cfg(not(feature = "occt"))]
             let mesh = tessellate(&solid, EXPORT_RES).to_mesh();
             #[cfg(feature = "occt")]
-            let mesh = match gridfinity_model::try_build_occt(&self.params)
+            let mesh = match gridfinity_model_backends::try_build_occt(&self.params)
+                .map_err(|e| e.to_string())
                 .and_then(|shape| shape.tessellate(0.02).map_err(|e| e.to_string()))
             {
                 Ok(mesh) => mesh,
@@ -1039,7 +1054,8 @@ impl App {
             #[cfg(not(feature = "occt"))]
             let mesh = tessellate(&solid, EXPORT_RES).to_mesh();
             #[cfg(feature = "occt")]
-            let mesh = match gridfinity_model::try_build_occt(&self.params)
+            let mesh = match gridfinity_model_backends::try_build_occt(&self.params)
+                .map_err(|e| e.to_string())
                 .and_then(|shape| shape.tessellate(0.02).map_err(|e| e.to_string()))
             {
                 Ok(mesh) => mesh,
@@ -1075,7 +1091,10 @@ impl App {
             }
         };
         #[cfg(feature = "occt")]
-        let pieces = match catch(|| gridfinity_model::try_build_pieces_occt(&self.params)) {
+        let pieces = match catch(|| {
+            gridfinity_model_backends::try_build_pieces_occt(&self.params)
+                .map_err(|e| e.to_string())
+        }) {
             Ok(p) => p,
             Err(msg) => {
                 self.status = format!("Export failed: {msg}");
@@ -1274,7 +1293,8 @@ impl App {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let mut dark = ui.visuals().dark_mode;
-                if widgets::segmented(ui, &mut dark, &[(false, "Light"), (true, "Dark")], false).changed()
+                if widgets::segmented(ui, &mut dark, &[(false, "Light"), (true, "Dark")], false)
+                    .changed()
                 {
                     ui.ctx().set_theme(if dark {
                         egui::ThemePreference::Dark

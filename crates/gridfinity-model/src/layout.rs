@@ -51,25 +51,32 @@ pub struct GridFootprint {
 }
 
 impl GridFootprint {
+    /// The bounding box of `cells`, or `None` for no cells and for a span too
+    /// wide to state in `i32`.
+    ///
+    /// The span is computed in `i64` because `max - min + 1` overflows for two
+    /// cells near opposite ends of the `i32` range, and this is a public helper
+    /// a caller may reach with any cell list. `Params::validate` refuses such a
+    /// model outright; this is the same refusal for callers that skip it.
     pub fn from_cells(cells: &[GridCell]) -> Option<GridFootprint> {
-        if cells.is_empty() {
-            return None;
-        }
-        let mut min_x = i32::MAX;
-        let mut min_y = i32::MAX;
-        let mut max_x = i32::MIN;
-        let mut max_y = i32::MIN;
+        let (mut min_x, mut min_y) = (i32::MAX, i32::MAX);
+        let (mut max_x, mut max_y) = (i32::MIN, i32::MIN);
         for c in cells {
             min_x = min_x.min(c.x);
             min_y = min_y.min(c.y);
             max_x = max_x.max(c.x);
             max_y = max_y.max(c.y);
         }
+        if cells.is_empty() {
+            return None;
+        }
+        let width = i64::from(max_x) - i64::from(min_x) + 1;
+        let depth = i64::from(max_y) - i64::from(min_y) + 1;
         Some(GridFootprint {
             min_x,
             min_y,
-            width_cells: max_x - min_x + 1,
-            depth_cells: max_y - min_y + 1,
+            width_cells: i32::try_from(width).ok()?,
+            depth_cells: i32::try_from(depth).ok()?,
         })
     }
 

@@ -1,12 +1,12 @@
-//! Native OCCT carving of finished bodies into printable pieces.
+//! Kernel-neutral carving of finished bodies into printable pieces.
 
 use super::*;
+use crate::error::{ModelError, Stage, Staged};
 use crate::layout::{GridCell, GridFootprint, compartments, partition_cells};
 use gridfinity_sketch::math::Vec2;
 use gridfinity_sketch::rectregion::{RectF, trace_rects};
 
-/// One printable OCCT body, named and positioned in the same partition as a
-/// the model's printable-body metadata.
+/// One printable body and its partition metadata.
 pub struct BinPiece<S> {
     pub name: String,
     pub bin: usize,
@@ -16,10 +16,8 @@ pub struct BinPiece<S> {
     pub row: i32,
     pub solid: S,
 }
-pub type OcctBinPiece = BinPiece<gridfinity_occt::Shape>;
-pub type AnalyticBinPiece = BinPiece<gridfinity_brep::Shape>;
 
-/// Intersects `whole` with the vertical OCCT prism over `piece_cells`, using
+/// Intersects `whole` with the vertical prism over `piece_cells`, using
 /// the same reentrant-corner reach as legacy carving, and returns one positive
 /// material shell per connected island of the piece.
 pub fn carve_to_cells_features<K: crate::kernel::FeatureKernel>(
@@ -27,7 +25,7 @@ pub fn carve_to_cells_features<K: crate::kernel::FeatureKernel>(
     pitch: f64,
     bin_cells: &[GridCell],
     piece_cells: &[GridCell],
-) -> Result<K::Shape, String> {
+) -> Result<K::Shape, ModelError> {
     let cell_rect = |c: &GridCell| RectF::new(c.x as f64 * pitch, c.y as f64 * pitch, pitch, pitch);
     let mut rects: Vec<RectF> = piece_cells.iter().map(cell_rect).collect();
     for c in piece_cells {
@@ -59,7 +57,7 @@ fn carve_baseplate_to_cells<K: crate::kernel::FeatureKernel>(
     p: &Params,
     bin_cells: &[GridCell],
     piece_cells: &[GridCell],
-) -> Result<K::Shape, String> {
+) -> Result<K::Shape, ModelError> {
     let grid = GridFootprint::from_cells(bin_cells)
         .expect("a native baseplate piece belongs to a nonempty plate");
     let mut rects = Vec::with_capacity(piece_cells.len());
@@ -96,7 +94,7 @@ fn carve_with_rects<K: crate::kernel::FeatureKernel>(
     whole: &K::Shape,
     rects: &[RectF],
     piece_cells: &[GridCell],
-) -> Result<K::Shape, String> {
+) -> Result<K::Shape, ModelError> {
     use crate::kernel::Boolean;
     use gridfinity_sketch::rectregion::{LoopStyle, shape_loop};
     use gridfinity_sketch::sketch::loop_area;
@@ -121,40 +119,36 @@ fn carve_with_rects<K: crate::kernel::FeatureKernel>(
             }
         })
         .collect();
-    let bounds = K::bounds(whole)
-        .map_err(|e| format!("OCCT could not bound a body before carving it: {e}"))?;
+    let bounds = K::bounds(whole).staged(Stage::Validation, "a body bounded before carving")?;
     let z = bounds.min[2] - 1.0;
     let tool = prisms_of_region::<K>(&loops, z, bounds.max[2] - bounds.min[2] + 2.0)?;
     let piece = K::boolean(whole, &tool, Boolean::Common)
-        .map_err(|e| format!("OCCT could not carve a printable piece: {e}"))?;
-    let shells = K::shell_volumes(&piece)
-        .map_err(|e| format!("OCCT could not inspect a carved piece: {e}"))?;
+        .staged(Stage::Boolean, "a printable piece carved from the body")?;
+    let shells = K::shell_volumes(&piece).staged(Stage::Validation, "a carved piece")?;
     let islands = compartments(piece_cells, &Default::default()).len();
     if shells.len() != islands || shells.iter().any(|volume| *volume <= 0.0) {
-        return Err(format!(
-            "an OCCT piece of {} cell(s) in {islands} island(s) has shell volumes {shells:?}",
-            piece_cells.len()
+        return Err(ModelError::new(
+            Stage::Validation,
+            "a carved piece",
+            format!(
+                "a {} piece of {} cell(s) in {islands} island(s) has shell volumes {shells:?}",
+                K::NAME,
+                piece_cells.len()
+            ),
         ));
     }
     Ok(piece)
 }
 
-/// Every printable piece declared by `p` as an OCCT body, built whole first and
+/// Every printable piece declared by `p`, built whole first and
 /// intersected with each partition's exact cell-region prism. No legacy solid
 /// is constructed or converted on this path.
 pub fn try_build_pieces_features<K: crate::kernel::FeatureKernel>(
     p: &Params,
-) -> Result<Vec<BinPiece<K::Shape>>, String> {
-    assert!(
-        p.pitch > 0.0,
-        "an OCCT piece prism is measured in a positive grid pitch, not {} mm",
-        p.pitch
-    );
+) -> Result<Vec<BinPiece<K::Shape>>, ModelError> {
+    p.validate()?;
     if p.mode == Mode::Baseplate {
         let cells = p.all_cells();
-        if cells.is_empty() {
-            return Ok(Vec::new());
-        }
         let mut lines = Vec::new();
         for line in p.bins.iter().flat_map(|bin| &bin.split_lines) {
             if !lines.contains(line) {
@@ -221,8 +215,4 @@ pub fn try_build_pieces_features<K: crate::kernel::FeatureKernel>(
         }
     }
     Ok(out)
-}
-
-pub fn try_build_pieces_occt(p: &Params) -> Result<Vec<OcctBinPiece>, String> {
-    try_build_pieces_features::<crate::kernel::OcctFeatures>(p)
 }

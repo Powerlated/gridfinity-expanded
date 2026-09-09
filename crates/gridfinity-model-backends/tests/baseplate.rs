@@ -1,0 +1,55 @@
+//! What a built baseplate is, checked through the OCCT backend.
+
+use gridfinity_model::gridfinity::{self, LogicalBin, Mode, PEG_HEIGHT, Params};
+use gridfinity_model::kernel::FeatureKernel;
+use gridfinity_model::layout::GridCell;
+use gridfinity_model_backends::OcctFeatures as K;
+
+fn build(p: &Params) -> Result<<K as FeatureKernel>::Shape, gridfinity_model::ModelError> {
+    gridfinity::try_build_features::<K>(p)
+}
+
+#[test]
+fn one_cell_is_one_valid_plate_with_one_open_socket() {
+    let p = Params {
+        mode: Mode::Baseplate,
+        ..Params::rect(1, 1)
+    };
+    let plate = build(&p).expect("the backend builds one plate cell");
+    let bounds = K::bounds(&plate).expect("bounds");
+    assert!(
+        (bounds.min[0] + 1e-7).abs() < 2e-7
+            && (bounds.min[1] + 1e-7).abs() < 2e-7
+            && (bounds.min[2] + 1e-7).abs() < 2e-7
+            && (bounds.max[0] - (p.pitch + 1e-7)).abs() < 2e-7
+            && (bounds.max[1] - (p.pitch + 1e-7)).abs() < 2e-7
+            && (bounds.max[2] - (PEG_HEIGHT + 1e-7)).abs() < 2e-7,
+        "one plate cell occupies its pitch square and peg height, got {bounds:?}"
+    );
+    let shells = K::shell_volumes(&plate).expect("shell volumes");
+    assert_eq!(shells.len(), 1, "one cell is one plate island");
+    assert!(shells[0] > 0.0, "the plate shell encloses material");
+    assert!(
+        K::volume(&plate).expect("volume") < p.pitch * p.pitch * PEG_HEIGHT,
+        "the through socket removes material from the outline prism"
+    );
+}
+
+#[test]
+fn separated_cell_islands_remain_two_printable_shells() {
+    let p = Params {
+        mode: Mode::Baseplate,
+        bins: vec![LogicalBin {
+            cells: vec![GridCell { x: 0, y: 0 }, GridCell { x: 2, y: 0 }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let plate = build(&p).expect("the backend builds both plate islands");
+    let shells = K::shell_volumes(&plate).expect("shell volumes");
+    assert_eq!(shells.len(), 2, "two separated cells are two plate islands");
+    assert!(
+        shells.iter().all(|volume| *volume > 0.0),
+        "each island shell encloses material: {shells:?}"
+    );
+}

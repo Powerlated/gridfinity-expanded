@@ -1,9 +1,8 @@
 //! Analytic feature instrumentation for integration tests; counts real fillet requests and completions.
 
 use gridfinity_model::gridfinity::{self, Params};
-use gridfinity_model::kernel::{
-    AnalyticFeatures as A, Boolean, Bounds, FeatureKernel, FilletEdge, Profile,
-};
+use gridfinity_model::kernel::{Boolean, Bounds, FeatureKernel, FilletEdge, Profile};
+use gridfinity_model_backends::AnalyticFeatures as A;
 use std::cell::Cell;
 
 #[derive(Clone, Copy, Default)]
@@ -72,9 +71,8 @@ impl FeatureKernel for Observed {
     fn shell_volumes(shape: &Self::Shape) -> Result<Vec<f64>, String> {
         A::shell_volumes(shape)
     }
-    /// Returns the analytic body's edge midpoints in millimetres.
-    fn edge_midpoints(shape: &Self::Shape) -> Result<Vec<[f64; 3]>, String> {
-        A::edge_midpoints(shape)
+    fn is_valid(shape: &Self::Shape) -> Result<bool, String> {
+        A::is_valid(shape)
     }
 }
 

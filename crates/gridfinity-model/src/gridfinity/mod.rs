@@ -1,4 +1,4 @@
-//! Gridfinity parameter planning and native OCCT body construction.
+//! Gridfinity parameter planning and kernel-neutral body construction.
 
 #[path = "baseplate_native.rs"]
 mod baseplate_native;
@@ -24,14 +24,13 @@ pub use self::pieces_native::*;
 pub use self::spec::*;
 use self::wall::*;
 
-/// Builds the complete body declared by `p` in OCCT.
-pub fn try_build_occt(p: &Params) -> Result<gridfinity_occt::Shape, String> {
-    try_build_features::<crate::kernel::OcctFeatures>(p)
-}
-
 /// Builds a bin using only the public Part-Studio-like feature vocabulary.
-pub fn try_build_features<K: crate::kernel::FeatureKernel>(p: &Params) -> Result<K::Shape, String> {
+pub fn try_build_features<K: crate::kernel::FeatureKernel>(
+    p: &Params,
+) -> Result<K::Shape, crate::error::ModelError> {
+    use crate::error::{ModelError, Stage, Staged};
     use crate::kernel::Boolean;
+    p.validate()?;
     if p.mode == Mode::Baseplate {
         return build_baseplate_features::<K>(p);
     }
@@ -42,42 +41,11 @@ pub fn try_build_features<K: crate::kernel::FeatureKernel>(p: &Params) -> Result
         }
         let one = build_closed_flat_bin::<K>(p, &bin.cells, &bin.pockets, bin.slope)?;
         body = Some(match body {
-            Some(all) => K::boolean(&all, &one, Boolean::Fuse)
-                .map_err(|e| format!("OCCT could not join logical bins: {e}"))?,
+            Some(all) => {
+                K::boolean(&all, &one, Boolean::Fuse).staged(Stage::Boolean, "two logical bins")?
+            }
             None => one,
         });
     }
-    body.ok_or_else(|| "a model with no cells has no OCCT body".to_string())
-}
-
-#[cfg(feature = "occt")]
-pub fn build(p: &Params) -> gridfinity_occt::Shape {
-    try_build_occt(p).expect("OCCT builds Gridfinity body")
-}
-
-#[cfg(feature = "occt")]
-pub fn try_build(p: &Params) -> Result<gridfinity_occt::Shape, String> {
-    try_build_occt(p)
-}
-
-#[cfg(feature = "occt")]
-pub fn try_build_pieces(p: &Params) -> Result<Vec<OcctBinPiece>, String> {
-    try_build_pieces_occt(p)
-}
-
-#[cfg(not(feature = "occt"))]
-pub fn build(p: &Params) -> gridfinity_brep::Shape {
-    try_build_features::<crate::kernel::AnalyticFeatures>(p)
-        .expect("the analytic feature kernel builds the Gridfinity body")
-}
-
-#[cfg(not(feature = "occt"))]
-pub fn try_build(p: &Params) -> Result<gridfinity_brep::Shape, String> {
-    try_build_features::<crate::kernel::AnalyticFeatures>(p)
-}
-
-/// Builds printable pieces through the analytic feature kernel.
-#[cfg(not(feature = "occt"))]
-pub fn try_build_pieces(p: &Params) -> Result<Vec<AnalyticBinPiece>, String> {
-    try_build_pieces_features::<crate::kernel::AnalyticFeatures>(p)
+    body.ok_or_else(|| ModelError::refused(Stage::EmptyModel, "a model with no cells has no body"))
 }

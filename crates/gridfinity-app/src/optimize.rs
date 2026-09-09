@@ -28,20 +28,20 @@ use crate::grouping::{GroupPlan, Grouping, choose_groups, outer_pack, plan_group
 use crate::input::{self, Object, Spec};
 use crate::report;
 use clap::{Parser, ValueEnum};
-#[cfg(feature = "occt")]
-use gridfinity_occt::Shape as Solid;
 use gridfinity_model::gridfinity::{self, LogicalBin, Mode, Params, Pocket};
-#[cfg(not(feature = "occt"))]
-use gridfinity_model::gridfinity::BinPiece;
-#[cfg(feature = "occt")]
-use gridfinity_model::gridfinity::OcctBinPiece as BinPiece;
 use gridfinity_model::layout::{GridCell, Piece, SplitLine, partition_cells};
 use gridfinity_model::printers::{compute_auto_split_lines, compute_staggered_split_lines};
 use gridfinity_model::subbin::{SubbinSpec, buildable_interior_corner};
 #[cfg(not(feature = "occt"))]
-use gridfinity_model::subbin::build_subbin;
+use gridfinity_model_backends::AnalyticBinPiece as BinPiece;
 #[cfg(feature = "occt")]
-use gridfinity_model::subbin::build_subbin_occt as build_subbin;
+use gridfinity_model_backends::OcctBinPiece as BinPiece;
+#[cfg(not(feature = "occt"))]
+use gridfinity_model_backends::build_subbin_analytic as build_subbin;
+#[cfg(feature = "occt")]
+use gridfinity_model_backends::build_subbin_occt as build_subbin;
+#[cfg(feature = "occt")]
+use gridfinity_occt::Shape as Solid;
 use gridfinity_project::drawer::{
     DrawerGrid, MAX_GRID, cavity_region, drawer_cells, drawer_grid, packing_area, packing_inset,
 };
@@ -767,7 +767,7 @@ fn soundness_of(pieces: &[Body<'_>]) -> Vec<PieceSoundness> {
                 solid.faces.len(),
                 solid.edges.len(),
                 solid.verts.len(),
-                gridfinity_model::audit(solid).warnings().count(),
+                gridfinity_brep::audit(solid).warnings().count(),
             );
             #[cfg(feature = "occt")]
             let (shells, faces, edges, verts, warnings) = {
@@ -1551,14 +1551,14 @@ fn fit(spec: Spec, mode: FitMode) -> Result<Run, String> {
         refusal: legacy_blends.refusal,
     };
     #[cfg(feature = "occt")]
-    let pieces = gridfinity_model::try_build_pieces_occt(&params)?;
+    let pieces = gridfinity_model_backends::try_build_pieces_occt(&params)?;
     #[cfg(feature = "occt")]
     let blends = BlendReport::default();
     let baseplate = match &plate_params {
         #[cfg(not(feature = "occt"))]
         Some(plate) => gridfinity::try_build_pieces(plate)?,
         #[cfg(feature = "occt")]
-        Some(plate) => gridfinity_model::try_build_pieces_occt(plate)?,
+        Some(plate) => gridfinity_model_backends::try_build_pieces_occt(plate)?,
         None => Vec::new(),
     };
     let subbins = build_subbins(&spec, &result, &bins, floor_fillet)?;
@@ -1947,13 +1947,13 @@ size = [15, 15]
             run.blends.requested,
             "a finer grid does not cost the compartments their floor fillets"
         );
-        let (min, max) = run.pieces.iter().fold(
-            (f64::INFINITY, f64::NEG_INFINITY),
-            |(lo, hi), piece| {
-                let (x0, x1, _, _) = extent(piece);
-                (lo.min(x0), hi.max(x1))
-            },
-        );
+        let (min, max) =
+            run.pieces
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), piece| {
+                    let (x0, x1, _, _) = extent(piece);
+                    (lo.min(x0), hi.max(x1))
+                });
         assert!(
             (min - 0.25).abs() < 0.2 && (max - (4.0 * 21.0 - 0.25)).abs() < 0.2,
             "a four-cell bin of 21 mm cells spans 0.25..83.75 mm, not {min}..{max}"
@@ -2149,7 +2149,14 @@ size = [30, 30, 200]
         );
         for piece in &run.baseplate {
             assert!(piece.name.contains("baseplate"), "{}", piece.name);
-            assert_eq!(soundness_of(&[Body { name: &piece.name, solid: &piece.solid }])[0].shells, 1);
+            assert_eq!(
+                soundness_of(&[Body {
+                    name: &piece.name,
+                    solid: &piece.solid
+                }])[0]
+                    .shells,
+                1
+            );
             assert_positive_shells(&piece.solid, &piece.name);
         }
     }
@@ -2274,22 +2281,22 @@ size = [30, 30]
         }
         #[cfg(not(feature = "occt"))]
         {
-        piece.solid.verts.iter().fold(
-            (
-                f64::INFINITY,
-                f64::NEG_INFINITY,
-                f64::INFINITY,
-                f64::NEG_INFINITY,
-            ),
-            |(lx, hx, ly, hy), v| {
+            piece.solid.verts.iter().fold(
                 (
-                    lx.min(v.point.x),
-                    hx.max(v.point.x),
-                    ly.min(v.point.y),
-                    hy.max(v.point.y),
-                )
-            },
-        )
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                ),
+                |(lx, hx, ly, hy), v| {
+                    (
+                        lx.min(v.point.x),
+                        hx.max(v.point.x),
+                        ly.min(v.point.y),
+                        hy.max(v.point.y),
+                    )
+                },
+            )
         }
     }
 
@@ -2331,8 +2338,7 @@ size = [30, 30]
         assert_eq!(run.params.plate_margin_y, 0.0);
         let (blx, bhx, _, _) = extent(&run.pieces[0]);
         assert!(
-            (blx - 0.25).abs() < 0.2
-                && (bhx - (2.0 * gridfinity::GRID_PITCH - 0.25)).abs() < 0.2,
+            (blx - 0.25).abs() < 0.2 && (bhx - (2.0 * gridfinity::GRID_PITCH - 0.25)).abs() < 0.2,
             "the bin is the cells it always was, {blx}..{bhx}"
         );
     }
@@ -2443,7 +2449,10 @@ baseplate = false",
                 "{} is one rectangular slab of cells, so it is one shell",
                 piece.name
             );
-            let mesh = piece.solid.tessellate(0.08).expect("sound body tessellates");
+            let mesh = piece
+                .solid
+                .tessellate(0.08)
+                .expect("sound body tessellates");
             assert_eq!(sound.faces, mesh.tri_count());
             assert_eq!(sound.edges, mesh.indices.len());
             assert_eq!(sound.verts, mesh.positions.len());

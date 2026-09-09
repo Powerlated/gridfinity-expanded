@@ -15,12 +15,12 @@ use gridfinity_model::gridfinity::{
 mod features;
 use features::Blends;
 use gridfinity_brep::Shape as Solid;
+use gridfinity_brep::audit::{audit, tessellation_leaks};
 use gridfinity_brep::tess::tessellate;
 use gridfinity_model::layout::{
     Axis, GridCell, GridEdge, Orientation, SplitLine, effective_walls, internal_edges,
     partition_cells, perimeter_edges,
 };
-use gridfinity_model::{audit, tessellation_leaks};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashSet};
 use std::panic::{AssertUnwindSafe, PanicHookInfo, catch_unwind};
@@ -447,7 +447,6 @@ fn gen_case(rng: &mut Rng, opts: Options) -> Case {
 // ---------------------------------------------------------------------------
 
 const TESS_SEGS: usize = 6;
-const ENCLOSED_PIECE: &str = "surrounded on every side";
 const VOLUME_DRIFT: f64 = 0.002;
 const SPLIT_TOL: f64 = 0.15;
 const QUANTUM: f64 = 20.0;
@@ -810,11 +809,10 @@ fn check(c: &Case) -> Result<(), String> {
         let mut carved = 0.0;
         for (i, piece) in pieces.iter().enumerate() {
             let solid = match gridfinity::carve_to_cells_features::<
-                gridfinity_model::kernel::AnalyticFeatures,
+                gridfinity_model_backends::AnalyticFeatures,
             >(&whole, c.params.pitch, &bin.cells, piece)
             {
                 Ok(s) => s,
-                Err(e) if e.contains(ENCLOSED_PIECE) => return Ok(()),
                 Err(e) => return Err(format!("carve piece {i}: {e}")),
             };
             sound(&solid, &format!("piece {i} "))?;
@@ -1235,7 +1233,7 @@ const FILLET_FAILED: &str = "fillet failed";
 /// the blend is refused; that used to be exempted here as documented policy and
 /// is a `FILLET_FAILED` failure now.
 #[test]
-#[ignore = "fuzzing is opt-in: cargo test --release -p gridfinity-model --test fuzz fuzz_inner_walls -- --ignored --exact --nocapture"]
+#[ignore = "fuzzing is opt-in: cargo test --release -p gridfinity-model-backends --test fuzz fuzz_inner_walls -- --ignored --exact --nocapture"]
 fn fuzz_inner_walls() {
     run(
         Options {
@@ -1252,7 +1250,7 @@ fn fuzz_inner_walls() {
 /// positions hand the triangulator a face whose loops do not tile, which is a
 /// live undiagnosed defect (see `crates/CLAUDE.md`).
 #[test]
-#[ignore = "fuzzing is opt-in: cargo test --release -p gridfinity-model --test fuzz fuzz_tidy_inner_walls -- --ignored --exact --nocapture"]
+#[ignore = "fuzzing is opt-in: cargo test --release -p gridfinity-model-backends --test fuzz fuzz_tidy_inner_walls -- --ignored --exact --nocapture"]
 fn fuzz_tidy_inner_walls() {
     run(
         Options {
@@ -1275,7 +1273,7 @@ fn fuzz_tidy_inner_walls() {
 /// (`FILLET_FAILED`), no compartment it rounded when closed comes back sharp
 /// (`OPENING_LOSES_FILLET`), and the solid is still sound.
 #[test]
-#[ignore = "fuzzing is opt-in: cargo test --release -p gridfinity-model --test fuzz fuzz_wall_openings -- --ignored --exact --nocapture"]
+#[ignore = "fuzzing is opt-in: cargo test --release -p gridfinity-model-backends --test fuzz fuzz_wall_openings -- --ignored --exact --nocapture"]
 fn fuzz_wall_openings() {
     run(
         Options {
@@ -1293,7 +1291,7 @@ fn fuzz_wall_openings() {
 /// the least room to work in. This is the gate for "adding a wall opening or an
 /// internal wall never breaks filleting".
 #[test]
-#[ignore = "fuzzing is opt-in: cargo test --release -p gridfinity-model --test fuzz fuzz_openings_and_inner_walls -- --ignored --exact --nocapture"]
+#[ignore = "fuzzing is opt-in: cargo test --release -p gridfinity-model-backends --test fuzz fuzz_openings_and_inner_walls -- --ignored --exact --nocapture"]
 fn fuzz_openings_and_inner_walls() {
     run(
         Options {
@@ -1323,7 +1321,7 @@ fn fuzz_openings_and_inner_walls() {
 /// bin *builds*, stays manifold, audits clean and tessellates without leaks,
 /// all of which it does.
 #[test]
-#[ignore = "fuzzing is opt-in: cargo test --release -p gridfinity-model --test fuzz fuzz_stripped_polyominoes -- --ignored --exact --nocapture"]
+#[ignore = "fuzzing is opt-in: cargo test --release -p gridfinity-model-backends --test fuzz fuzz_stripped_polyominoes -- --ignored --exact --nocapture"]
 fn fuzz_stripped_polyominoes() {
     run(
         Options {
@@ -1341,7 +1339,7 @@ fn fuzz_stripped_polyominoes() {
 /// The split path through the web app's partition model: arbitrary connected
 /// polyomino pieces carved off one bin.
 #[test]
-#[ignore = "fuzzing is opt-in: cargo test --release -p gridfinity-model --test fuzz fuzz_bin_shapes -- --ignored --exact --nocapture"]
+#[ignore = "fuzzing is opt-in: cargo test --release -p gridfinity-model-backends --test fuzz fuzz_bin_shapes -- --ignored --exact --nocapture"]
 fn fuzz_bin_shapes() {
     run(
         Options {
@@ -1358,7 +1356,7 @@ fn fuzz_bin_shapes() {
 /// The split path through the product's own model: `SplitLine`s and
 /// `partition_cells`, plus everything a split is supposed to mean.
 #[test]
-#[ignore = "fuzzing is opt-in: cargo test --release -p gridfinity-model --test fuzz fuzz_split_pieces -- --ignored --exact --nocapture"]
+#[ignore = "fuzzing is opt-in: cargo test --release -p gridfinity-model-backends --test fuzz fuzz_split_pieces -- --ignored --exact --nocapture"]
 fn fuzz_split_pieces() {
     run(
         Options {
@@ -1377,7 +1375,7 @@ fn fuzz_split_pieces() {
 /// abuts a reentrant fillet panics the open-run planner, and a free-form wall
 /// makes the model over-ask for floor blends.
 #[test]
-#[ignore = "fuzzing is opt-in: cargo test --release -p gridfinity-model --test fuzz fuzz_params_broad -- --ignored --exact --nocapture"]
+#[ignore = "fuzzing is opt-in: cargo test --release -p gridfinity-model-backends --test fuzz fuzz_params_broad -- --ignored --exact --nocapture"]
 fn fuzz_params_broad() {
     run(
         Options {

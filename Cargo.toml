@@ -6,6 +6,7 @@ members = [
     "crates/gridfinity-brep",
     "crates/gridfinity-occt",
     "crates/gridfinity-model",
+    "crates/gridfinity-model-backends",
     "crates/gridfinity-project",
     "crates/gridfinity-render",
     "crates/gridfinity-sketch",

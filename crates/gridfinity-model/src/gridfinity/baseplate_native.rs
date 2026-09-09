@@ -1,7 +1,7 @@
-//! Native OCCT Gridfinity baseplate construction.
+//! Kernel-neutral Gridfinity baseplate construction.
 
 use super::*;
-use crate::kernel::KernelShape;
+use crate::error::ModelError;
 use crate::layout::{GridCell, GridFootprint};
 use gridfinity_sketch::math::Vec2;
 use gridfinity_sketch::nesting::containment;
@@ -82,17 +82,21 @@ pub(super) fn plate_cell_rect(
     rect
 }
 
-/// The plate declared by `p` as native OCCT solids: one rounded outline prism
+/// The plate declared by `p`: one rounded outline prism
 /// per connected island, holed by the traced voids and by one four-section peg
 /// socket per cell, with disjoint islands fused into the returned shape.
 pub(super) fn build_baseplate_features<K: crate::kernel::FeatureKernel>(
     p: &Params,
-) -> Result<K::Shape, String> {
+) -> Result<K::Shape, ModelError> {
+    use crate::error::{Stage, Staged};
     use crate::kernel::{Boolean, Profile};
 
     let cells = p.all_cells();
     if cells.is_empty() {
-        return Err("a baseplate with no cells has no OCCT body".to_string());
+        return Err(ModelError::refused(
+            Stage::EmptyModel,
+            "a baseplate with no cells has no body",
+        ));
     }
     let grid = GridFootprint::from_cells(&cells)
         .expect("a plate of at least one cell has a bounding rectangle");
@@ -129,7 +133,7 @@ pub(super) fn build_baseplate_features<K: crate::kernel::FeatureKernel>(
         .collect();
     assert!(
         !outers.is_empty(),
-        "a baseplate of {} cell(s) has no outer OCCT profile",
+        "a baseplate of {} cell(s) has no outer profile",
         cells.len()
     );
 
@@ -147,8 +151,8 @@ pub(super) fn build_baseplate_features<K: crate::kernel::FeatureKernel>(
         let profile: Profile = std::iter::once(outline[outer_i].clone())
             .chain(holes)
             .collect();
-        let mut island = K::prism(&profile, 0.0, PEG_HEIGHT)
-            .map_err(|e| format!("OCCT could not extrude a baseplate island: {e}"))?;
+        let mut island =
+            K::prism(&profile, 0.0, PEG_HEIGHT).staged(Stage::Extrude, "a baseplate island")?;
 
         for &cell in &cells {
             let centre = Vec2::new(
@@ -156,9 +160,12 @@ pub(super) fn build_baseplate_features<K: crate::kernel::FeatureKernel>(
                 (cell.y as f64 + 0.5) * p.pitch,
             );
             let Some(owner) = island_of(centre, &outers, &outline, &containers) else {
-                return Err(format!(
-                    "cell ({}, {}) lies inside no OCCT baseplate island",
-                    cell.x, cell.y
+                return Err(ModelError::refused(
+                    Stage::Profile,
+                    format!(
+                        "cell ({}, {}) lies inside no baseplate island",
+                        cell.x, cell.y
+                    ),
                 ));
             };
             if outers[owner] != outer_i {
@@ -173,76 +180,25 @@ pub(super) fn build_baseplate_features<K: crate::kernel::FeatureKernel>(
                 (middle, PEG_Z2),
                 (top, PEG_HEIGHT),
             ])
-            .map_err(|e| format!("OCCT could not loft a baseplate socket: {e}"))?;
+            .staged(Stage::Loft, "a baseplate socket")?;
             island = K::boolean(&island, &socket, Boolean::Cut)
-                .map_err(|e| format!("OCCT could not cut a baseplate socket: {e}"))?;
+                .staged(Stage::Boolean, "a baseplate socket")?;
         }
         result = Some(match result {
             Some(body) => K::boolean(&body, &island, Boolean::Fuse)
-                .map_err(|e| format!("OCCT could not join baseplate islands: {e}"))?,
+                .staged(Stage::Boolean, "two baseplate islands")?,
             None => island,
         });
     }
-    let result = result.expect("at least one outer profile produces one OCCT island");
-    if !result
-        .is_valid()
-        .map_err(|e| format!("OCCT could not validate the baseplate: {e}"))?
-    {
-        return Err("OCCT built an invalid baseplate".to_string());
+    let result = result.ok_or_else(|| {
+        ModelError::refused(Stage::Profile, "a baseplate has no outer material island")
+    })?;
+    if !K::is_valid(&result).staged(Stage::Validation, "the finished baseplate")? {
+        return Err(ModelError::new(
+            Stage::Validation,
+            "the finished baseplate",
+            format!("{} built an invalid body", K::NAME),
+        ));
     }
     Ok(result)
-}
-
-pub(super) fn build_baseplate_occt(p: &Params) -> Result<gridfinity_occt::Shape, String> {
-    build_baseplate_features::<crate::kernel::OcctFeatures>(p)
-}
-
-#[cfg(all(test, feature = "occt"))]
-mod occt_tests {
-    use super::*;
-
-    #[test]
-    fn one_cell_is_one_valid_plate_with_one_open_socket() {
-        let p = Params {
-            mode: Mode::Baseplate,
-            ..Params::rect(1, 1)
-        };
-        let plate = build_baseplate_occt(&p).expect("OCCT builds one plate cell");
-        let bounds = plate.bounds().expect("bounds");
-        assert!(
-            (bounds.min[0] + 1e-7).abs() < 2e-7
-                && (bounds.min[1] + 1e-7).abs() < 2e-7
-                && (bounds.min[2] + 1e-7).abs() < 2e-7
-                && (bounds.max[0] - (p.pitch + 1e-7)).abs() < 2e-7
-                && (bounds.max[1] - (p.pitch + 1e-7)).abs() < 2e-7
-                && (bounds.max[2] - (PEG_HEIGHT + 1e-7)).abs() < 2e-7,
-            "one plate cell occupies its pitch square and peg height, got {bounds:?}"
-        );
-        let shells = plate.shell_volumes().expect("shell volumes");
-        assert_eq!(shells.len(), 1, "one cell is one plate island");
-        assert!(shells[0] > 0.0, "the plate shell encloses material");
-        assert!(
-            plate.volume().expect("volume") < p.pitch * p.pitch * PEG_HEIGHT,
-            "the through socket removes material from the outline prism"
-        );
-    }
-
-    #[test]
-    fn separated_cell_islands_remain_two_printable_shells() {
-        let p = Params {
-            mode: Mode::Baseplate,
-            bins: vec![LogicalBin {
-                cells: vec![GridCell { x: 0, y: 0 }, GridCell { x: 2, y: 0 }],
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let plate = build_baseplate_occt(&p).expect("OCCT builds both plate islands");
-        let shells = plate.shell_volumes().expect("shell volumes");
-        assert_eq!(shells.len(), 2, "two separated cells are two plate islands");
-        assert!(
-            shells.iter().all(|volume| *volume > 0.0),
-            "each island shell encloses material: {shells:?}"
-        );
-    }
 }

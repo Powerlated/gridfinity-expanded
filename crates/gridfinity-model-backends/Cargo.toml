@@ -1,0 +1,30 @@
+[package]
+name = "gridfinity-model-backends"
+description = "Concrete analytic and OCCT backends for gridfinity-model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+occt = ["gridfinity-occt/occt"]
+
+[dependencies]
+gridfinity-model = { path = "../gridfinity-model" }
+gridfinity-brep = { path = "../gridfinity-brep" }
+gridfinity-occt = { path = "../gridfinity-occt" }
+gridfinity-sketch = { path = "../gridfinity-sketch" }
+
+[dev-dependencies]
+mimalloc = "0.1"
+rayon = "1"
+
+# The OCCT-backed tests need the real kernel behind the `occt` feature; the
+# analytic ones do not, but a single feature keeps `cargo test -p` honest.
+[[test]]
+name = "bin"
+required-features = ["occt"]
+
+[[test]]
+name = "baseplate"
+required-features = ["occt"]

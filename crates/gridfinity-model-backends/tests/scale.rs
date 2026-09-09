@@ -9,8 +9,10 @@ use gridfinity_model::layout::GridCell;
 use std::time::Instant;
 
 /// Builds analytic features, exposing topology for tessellation timing.
-fn try_build(params: &Params) -> Result<gridfinity_brep::topo::Solid, String> {
-    gridfinity_model::gridfinity::try_build_features::<gridfinity_model::kernel::AnalyticFeatures>(
+fn try_build(
+    params: &Params,
+) -> Result<gridfinity_brep::topo::Solid, gridfinity_model::ModelError> {
+    gridfinity_model::gridfinity::try_build_features::<gridfinity_model_backends::AnalyticFeatures>(
         params,
     )
     .map(gridfinity_brep::Shape::into_solid)
@@ -48,7 +50,7 @@ fn blob_phase(w: i32, h: i32, phase: f64) -> Vec<GridCell> {
 }
 
 #[test]
-#[ignore = "benchmark: cargo test --release --test scale -- --ignored --nocapture"]
+#[ignore = "benchmark: cargo test --release -p gridfinity-model-backends --test scale -- --ignored --nocapture"]
 fn pipeline_bench() {
     use std::sync::mpsc::sync_channel;
     let (w, h) = match std::env::var("SCALE_WH") {
@@ -145,7 +147,7 @@ fn time_one(w: i32, h: i32) {
 }
 
 #[test]
-#[ignore = "benchmark: cargo test --release --test scale -- --ignored --nocapture"]
+#[ignore = "benchmark: cargo test --release -p gridfinity-model-backends --test scale -- --ignored --nocapture"]
 fn tess_bench() {
     let (bw, bh) = match std::env::var("SCALE_WH") {
         Ok(s) => {
@@ -181,7 +183,7 @@ fn tess_bench() {
 }
 
 #[test]
-#[ignore = "benchmark: cargo test --release --test scale -- --ignored --nocapture"]
+#[ignore = "benchmark: cargo test --release -p gridfinity-model-backends --test scale -- --ignored --nocapture"]
 fn build_bench() {
     let (w, h) = match std::env::var("SCALE_WH") {
         Ok(s) => {
@@ -203,7 +205,7 @@ fn build_bench() {
 }
 
 #[test]
-#[ignore = "benchmark: cargo test --release --test scale -- --ignored --nocapture"]
+#[ignore = "benchmark: cargo test --release -p gridfinity-model-backends --test scale -- --ignored --nocapture"]
 fn feature_build_bench() {
     let (w, h) = match std::env::var("SCALE_WH") {
         Ok(s) => {
@@ -225,7 +227,7 @@ fn feature_build_bench() {
 }
 
 #[test]
-#[ignore = "benchmark: cargo test --release --test scale -- --ignored --nocapture"]
+#[ignore = "benchmark: cargo test --release -p gridfinity-model-backends --test scale -- --ignored --nocapture"]
 fn scale_report() {
     println!();
     for (w, h) in [
@@ -243,7 +245,7 @@ fn scale_report() {
 }
 
 #[test]
-#[ignore = "benchmark: cargo test --release --test scale -- --ignored --nocapture"]
+#[ignore = "benchmark: cargo test --release -p gridfinity-model-backends --test scale -- --ignored --nocapture"]
 fn scale_features() {
     let variants: [(&str, Params); 4] = [
         ("default (h3, fillet 3.0, rc 2.5)", Params::default()),
@@ -294,7 +296,7 @@ fn scale_features() {
 }
 
 #[test]
-#[ignore = "benchmark: cargo test --release --test scale -- --ignored --nocapture"]
+#[ignore = "benchmark: cargo test --release -p gridfinity-model-backends --test scale -- --ignored --nocapture"]
 fn scale_profile() {
     let (w, h) = match std::env::var("SCALE_WH") {
         Ok(s) => {

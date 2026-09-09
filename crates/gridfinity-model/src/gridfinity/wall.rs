@@ -1,41 +1,16 @@
-//! Free-form inner walls, as the islands a compartment's cavity is carved
-//! around.
+//! Free-form inner-wall profiles clipped to the cavity that contains them.
 //!
 //! A wall the user drew anywhere in the bin is not a boundary edge and cannot be
 //! walked; it is a rectangle of material standing in the cavity, so
-//! `inner_wall_quad` gives it its rounded outline and the cavity subtracts it.
-//! `inner_wall_quad_in` additionally refuses one that does not lie inside the
-//! compartment it was offered to. Height decides which of the three shapes it
-//! becomes: a full-height wall is an `Island` the cavity is differenced by, a
-//! partial-height one crossing the compartment boundary is a `Notch` of a
-//! `Banded` slab stack, and one wholly inside the compartment is an `Island`
-//! with a `top`.
+//! `inner_wall_quad` gives it its rounded outline. `inner_wall_loops_in` clips
+//! that outline to one cavity, so a wall may meet the perimeter without adding
+//! material outside the bin.
 
 use super::*;
 use gridfinity_sketch::math::Vec2;
+use gridfinity_sketch::region2d::region_intersection;
 use gridfinity_sketch::round::short_arc;
-use gridfinity_sketch::sketch::{Seg, loop_area, point_in_segs, reverse_loop};
-
-#[derive(Clone, Debug)]
-pub(super) struct Island {
-    pub(super) segs: Vec<Seg>,
-    pub(super) top: Option<f64>,
-    pub(super) fr: f64,
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct Notch {
-    pub(super) quad: Vec<Seg>,
-    pub(super) contact: Vec<Seg>,
-    pub(super) top: f64,
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct Banded {
-    pub(super) outline_a: Vec<Vec<(Seg, Option<usize>)>>,
-    pub(super) outline_b: Vec<Seg>,
-    pub(super) notches: Vec<Notch>,
-}
+use gridfinity_sketch::sketch::{Seg, loop_area, reverse_loop};
 
 pub(super) fn inner_wall_quad(w: &InnerWall, r: f64) -> Option<Vec<Seg>> {
     let a = Vec2::new(w.x1, w.y1);
@@ -101,15 +76,12 @@ pub(super) fn inner_wall_quad(w: &InnerWall, r: f64) -> Option<Vec<Seg>> {
     Some(out)
 }
 
-pub(super) fn inner_wall_quad_in(w: &InnerWall, r: f64, outer: &[Seg]) -> Option<Vec<Seg>> {
-    let sharp = inner_wall_quad(w, 0.0)?;
-    if r < MIN_QUAD_ROUND {
-        return Some(sharp);
-    }
-    let floats_free = sharp.iter().all(|s| point_in_segs(s.start(), outer));
-    if floats_free {
-        inner_wall_quad(w, r)
-    } else {
-        Some(sharp)
-    }
+pub(super) fn inner_wall_loops_in(w: &InnerWall, r: f64, outer: &[Seg]) -> Vec<Vec<Seg>> {
+    let Some(quad) = inner_wall_quad(w, r) else {
+        return Vec::new();
+    };
+    region_intersection(&[quad], &[outer.to_vec()])
+        .into_iter()
+        .filter(|loop_| loop_area(loop_) > 0.0)
+        .collect()
 }

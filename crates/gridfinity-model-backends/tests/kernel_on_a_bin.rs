@@ -22,7 +22,7 @@ use std::collections::HashMap;
 
 /// Builds analytic features and exposes topology only to kernel tests.
 fn build(params: &Params) -> Solid {
-    gridfinity::try_build_features::<gridfinity_model::kernel::AnalyticFeatures>(params)
+    gridfinity::try_build_features::<gridfinity_model_backends::AnalyticFeatures>(params)
         .expect("analytic features build the bin fixture")
         .into_solid()
 }

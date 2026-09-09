@@ -1,13 +1,31 @@
-//! Native OCCT construction of Gridfinity bins.
+//! Kernel-neutral feature construction of Gridfinity bins.
 //!
-//! The two-dimensional planners remain kernel-neutral. This module consumes
-//! their cell outline and cavity loops as volumetric OCCT operations, so no
-//! legacy B-rep topology crosses into the native path.
+//! `outline`, `cavity`, `opening` and `wall` plan in two dimensions; this
+//! module is where their loops become a body, in the five operations of
+//! `crate::kernel`: the outline is **extruded** to a prism, each cell's peg is
+//! **lofted** through three rings, cavities and fastener bores are **cut**, a
+//! sloped floor is a cut against a half space, the pegs are **fused** on, and
+//! the cavity floor is **filleted** along edges this module names from its own
+//! planning rather than by asking the backend what edges exist.
+//!
+//! ## Floor fillets and inner walls
+//!
+//! A floor blend is emitted only for a cavity that contains **no** inner wall.
+//! A blend running into an arbitrary wall junction has no clean run-out --
+//! neither backend produces a valid body for one -- so where a compartment
+//! holds a wall the wall wins and the floor there is left square. A requested
+//! `floor_fillet` is therefore honoured in wall-free compartments and silently
+//! not honoured inside a compartment an inner wall crosses. Wall-free bins are
+//! unaffected.
 
 use super::*;
-use crate::kernel::{Boolean, FeatureKernel, FilletEdge, KernelShape, OcctFeatures, Profile};
+use crate::error::{ModelError, Stage, Staged};
+use crate::kernel::{Boolean, FeatureKernel, FilletEdge, Profile};
 use crate::layout::{GridCell, effective_walls};
-use gridfinity_sketch::sketch::{Seg, Sketch, loop_area, reverse_loop};
+use gridfinity_sketch::region2d::point_seg_distance;
+use gridfinity_sketch::region2d::{region_difference, region_union};
+use gridfinity_sketch::round::seg_mid;
+use gridfinity_sketch::sketch::{COINCIDENT, Seg, Sketch, loop_area, point_in_segs, reverse_loop};
 
 fn slope_span(cells: &[GridCell], pitch: f64, ux: f64, uy: f64) -> (f64, f64) {
     let mut min_a = f64::INFINITY;
@@ -31,30 +49,26 @@ fn uphill_unit(dir: SlopeDir) -> (f64, f64) {
     }
 }
 
-/// A closed, flat bin over `cells`, built as an OCCT outer prism and peg lofts
+/// A closed, flat bin over `cells`, built as an outer prism and peg lofts
 /// minus its planned cavity prisms and optional fastener bores.
 pub(super) fn build_closed_flat_bin<K: FeatureKernel>(
     p: &Params,
     cells: &[GridCell],
     pockets: &[Pocket],
     slope: Option<BinSlope>,
-) -> Result<K::Shape, String> {
+) -> Result<K::Shape, ModelError> {
     if cells.is_empty() {
-        return Err("a bin with no cells has no OCCT body".to_string());
+        return Err(ModelError::refused(
+            Stage::EmptyModel,
+            "a bin with no cells has no body",
+        ));
     }
     let walls = effective_walls(cells, cells, &p.open_edges, &p.divider_edges);
     let openish = !walls.open.is_empty();
-    let inset = |_: &crate::layout::GridEdge| HALF_TOL;
     let walled = |edge: &crate::layout::GridEdge| walls.walled.contains(edge);
-    let mut shared = SharedWithPegs::default();
     let outline: Vec<Vec<Seg>> = boundary_steps(cells)
         .iter()
-        .map(|steps| {
-            author_outer_loop(steps, p.pitch, &inset, &walled, &mut shared)
-                .into_iter()
-                .map(|piece| piece.seg)
-                .collect()
-        })
+        .map(|steps| author_outer_loop(steps, p.pitch, &walled))
         .collect();
     let mut body = prisms_of_region::<K>(&outline, PEG_HEIGHT, p.total_height() - PEG_HEIGHT)?;
 
@@ -70,10 +84,10 @@ pub(super) fn build_closed_flat_bin<K: FeatureKernel>(
             (middle, PEG_Z2),
             (top, PEG_HEIGHT),
         ])
-        .map_err(|e| format!("OCCT could not loft a bin peg: {e}"))?;
+        .staged(Stage::Loft, "a bin peg")?;
         for tool in fastener_tools::<K>(p, cell)? {
             peg = K::boolean(&peg, &tool, Boolean::Cut)
-                .map_err(|e| format!("OCCT could not cut a peg fastener recess: {e}"))?;
+                .staged(Stage::Boolean, "a peg fastener recess")?;
         }
         pegs.push(peg);
     }
@@ -117,7 +131,7 @@ pub(super) fn build_closed_flat_bin<K: FeatureKernel>(
     } else {
         pocket_cavity(pockets)
     };
-    let mut wall_tools = Vec::new();
+    let mut floor_edges = Vec::new();
     let spans = open_spans(cells, p.pitch, &walls);
     for (outer, holes) in cavities {
         let outer = if openish {
@@ -129,99 +143,149 @@ pub(super) fn build_closed_flat_bin<K: FeatureKernel>(
             .iter()
             .map(|hole| shape_cavity_loop(hole, rc, fr))
             .collect();
-        let cavity: Profile = std::iter::once(outer.clone()).chain(holes).collect();
-        let mut tool = K::prism(
-            &cavity,
-            BASE_TOTAL_HEIGHT + FLOOR_THICKNESS,
-            p.total_height() - (BASE_TOTAL_HEIGHT + FLOOR_THICKNESS),
-        )
-        .map_err(|e| format!("OCCT could not extrude a bin cavity: {e}"))?;
-        if let Some((origin, normal)) = ramp {
-            tool = K::cut_half_space(
-                &tool,
-                [origin.x, origin.y, origin.z],
-                [-normal.x, -normal.y, -normal.z],
-            )
-            .map_err(|e| format!("OCCT could not trim a cavity to its sloped floor: {e}"))?;
-        }
-        body = K::boolean(&body, &tool, Boolean::Cut)
-            .map_err(|e| format!("OCCT could not hollow a bin cavity: {e}"))?;
-        for wall in p.inner_walls.iter().filter(|_| !openish && slope.is_none()) {
-            let Some(loop_) = inner_wall_quad_in(wall, fr, &outer) else {
-                continue;
-            };
-            let height = wall
-                .height
-                .unwrap_or_else(|| p.total_height() - (BASE_TOTAL_HEIGHT + FLOOR_THICKNESS))
-                .min(p.total_height() - (BASE_TOTAL_HEIGHT + FLOOR_THICKNESS));
-            if height <= 0.0 {
+        let clipped = if openish {
+            clip_cavity_to_outline(&outer, &outline)
+        } else {
+            vec![outer]
+        };
+        for clipped_outer in clipped {
+            let owned_holes: Vec<Vec<Seg>> = holes
+                .iter()
+                .filter(|hole| point_in_segs(hole[0].start(), &clipped_outer))
+                .cloned()
+                .collect();
+            let cavity: Profile = std::iter::once(clipped_outer.clone())
+                .chain(owned_holes.iter().cloned())
+                .collect();
+            let cavity_depth = p.total_height() - (BASE_TOTAL_HEIGHT + FLOOR_THICKNESS);
+            let mut wall_regions = Vec::new();
+            for wall in &p.inner_walls {
+                let height = wall.height.unwrap_or(cavity_depth).min(cavity_depth);
+                let loops = inner_wall_loops_in(wall, fr, &clipped_outer);
+                if height <= 0.0 || loops.is_empty() {
+                    continue;
+                }
+                wall_regions.push((height, loops));
+            }
+
+            // A wall is material omitted from one full-height cavity cut. A
+            // partial wall is then opened only above its top. This avoids the
+            // coplanar slice seams produced by stacking cavity prisms.
+            let all_walls = wall_regions
+                .iter()
+                .map(|(_, loops)| loops.clone())
+                .reduce(|a, b| region_union(&a, &b));
+            let cut_region = all_walls
+                .as_ref()
+                .map_or_else(|| cavity.clone(), |walls| region_difference(&cavity, walls));
+            if cut_region.is_empty() {
                 continue;
             }
-            wall_tools.push(
-                K::prism(&vec![loop_], BASE_TOTAL_HEIGHT + FLOOR_THICKNESS, height)
-                    .map_err(|e| format!("OCCT could not extrude a free-form wall: {e}"))?,
-            );
+            let mut tool = prisms_of_region::<K>(
+                &cut_region,
+                BASE_TOTAL_HEIGHT + FLOOR_THICKNESS,
+                cavity_depth,
+            )?;
+            if let Some((origin, normal)) = ramp {
+                tool = K::cut_half_space(
+                    &tool,
+                    [origin.x, origin.y, origin.z],
+                    [-normal.x, -normal.y, -normal.z],
+                )
+                .staged(Stage::Boolean, "a cavity trimmed to its sloped floor")?;
+            }
+            body = K::boolean(&body, &tool, Boolean::Cut)
+                .staged(Stage::Boolean, "a hollowed bin cavity")?;
+
+            let mut partial_heights: Vec<f64> = wall_regions
+                .iter()
+                .map(|(height, _)| *height)
+                .filter(|height| *height < cavity_depth - 1e-9)
+                .collect();
+            partial_heights.sort_by(f64::total_cmp);
+            partial_heights.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+            for height in partial_heights {
+                let at_height = wall_regions
+                    .iter()
+                    .filter(|(h, _)| (*h - height).abs() < 1e-9)
+                    .map(|(_, loops)| loops.clone())
+                    .reduce(|a, b| region_union(&a, &b))
+                    .unwrap_or_default();
+                let taller = wall_regions
+                    .iter()
+                    .filter(|(h, _)| *h > height + 1e-9)
+                    .map(|(_, loops)| loops.clone())
+                    .reduce(|a, b| region_union(&a, &b));
+                let top_region = taller.map_or(at_height.clone(), |keep| {
+                    region_difference(&at_height, &keep)
+                });
+                if top_region.is_empty() {
+                    continue;
+                }
+                let top_tool = prisms_of_region::<K>(
+                    &top_region,
+                    BASE_TOTAL_HEIGHT + FLOOR_THICKNESS + height,
+                    cavity_depth - height,
+                )?;
+                body = K::boolean(&body, &top_tool, Boolean::Cut)
+                    .staged(Stage::Boolean, "a partial-height wall")?;
+            }
+
+            // A floor blend cannot terminate cleanly against an arbitrary wall
+            // junction in either backend. Preserve it in wall-free cavities;
+            // the wall itself takes precedence where the two features conflict.
+            if fr > MIN_USEFUL_BLEND && wall_regions.is_empty() {
+                let floor_z = BASE_TOTAL_HEIGHT + FLOOR_THICKNESS;
+                let wall_segments: Vec<&Seg> = all_walls.iter().flatten().flatten().collect();
+                floor_edges.extend(cut_region.iter().flatten().filter_map(|segment| {
+                    let mid = seg_mid(segment);
+                    let belongs_to_cavity = cavity
+                        .iter()
+                        .flatten()
+                        .any(|original| point_seg_distance(mid, original) < COINCIDENT);
+                    let near_wall = wall_segments.iter().any(|wall| {
+                        [segment.start(), mid, segment.end()]
+                            .into_iter()
+                            .any(|point| point_seg_distance(point, wall) <= fr + COINCIDENT)
+                    });
+                    if !belongs_to_cavity || near_wall || (openish && on_outline(&outline, mid)) {
+                        None
+                    } else {
+                        Some(FilletEdge {
+                            midpoint: [mid.x, mid.y, floor_z],
+                            radius: fr,
+                        })
+                    }
+                }));
+            }
         }
-    }
-    for wall in wall_tools {
-        body = K::boolean(&body, &wall, Boolean::Fuse)
-            .map_err(|e| format!("OCCT could not join a free-form wall: {e}"))?;
     }
 
     if fr > MIN_USEFUL_BLEND {
-        let floor_z = BASE_TOTAL_HEIGHT + FLOOR_THICKNESS;
-        let bounds = K::bounds(&body)
-            .map_err(|e| format!("OCCT could not bound the bin before filleting it: {e}"))?;
-        let edges: Vec<FilletEdge> = K::edge_midpoints(&body)
-            .map_err(|e| format!("OCCT could not list the cavity edges: {e}"))?
-            .into_iter()
-            .filter(|mid| {
-                (mid[2] - floor_z).abs() < 1e-7
-                    && (!openish
-                        || (mid[0] - bounds.min[0]).abs() > 2e-7
-                            && (mid[0] - bounds.max[0]).abs() > 2e-7
-                            && (mid[1] - bounds.min[1]).abs() > 2e-7
-                            && (mid[1] - bounds.max[1]).abs() > 2e-7)
-            })
-            .map(|midpoint| FilletEdge {
-                midpoint,
-                radius: fr,
-            })
-            .collect();
-        assert!(
-            !edges.is_empty(),
-            "a bin asking for a {fr} mm floor fillet has no edge on its floor at z={floor_z}"
-        );
-        body = K::fillet(&body, &edges, 1e-7)
-            .map_err(|e| format!("OCCT could not fillet the cavity floor: {e}"))?;
+        if !floor_edges.is_empty() {
+            body =
+                K::fillet(&body, &floor_edges, 1e-7).staged(Stage::Fillet, "the cavity floor")?;
+        }
     }
     for peg in pegs {
         body = K::boolean(&body, &peg, Boolean::Fuse)
-            .map_err(|e| format!("OCCT could not join a bin peg: {e}"))?;
+            .staged(Stage::Boolean, "a bin peg joined to the body")?;
     }
-    if !body
-        .is_valid()
-        .map_err(|e| format!("OCCT could not validate the bin: {e}"))?
-    {
-        return Err("OCCT built an invalid bin".to_string());
+    if !K::is_valid(&body).staged(Stage::Validation, "the finished bin")? {
+        return Err(ModelError::new(
+            Stage::Validation,
+            "the finished bin",
+            format!("{} built an invalid body", K::NAME),
+        ));
     }
     Ok(body)
-}
-
-pub(super) fn build_closed_flat_bin_occt(
-    p: &Params,
-    cells: &[GridCell],
-    pockets: &[Pocket],
-    slope: Option<BinSlope>,
-) -> Result<gridfinity_occt::Shape, String> {
-    build_closed_flat_bin::<OcctFeatures>(p, cells, pockets, slope)
 }
 
 pub(super) fn prisms_of_region<K: FeatureKernel>(
     loops: &[Vec<Seg>],
     z: f64,
     height: f64,
-) -> Result<K::Shape, String> {
+) -> Result<K::Shape, ModelError> {
     let mut outers: Vec<(Vec<Seg>, Vec<Vec<Seg>>)> = loops
         .iter()
         .filter(|one| loop_area(one) > 0.0)
@@ -239,24 +303,33 @@ pub(super) fn prisms_of_region<K: FeatureKernel>(
                     .expect("finite outline areas compare")
             })
             .map(|(i, _)| i)
-            .ok_or_else(|| "an OCCT outline hole lies inside no material island".to_string())?;
+            .ok_or_else(|| {
+                ModelError::refused(
+                    Stage::Profile,
+                    "an outline hole lies inside no material island",
+                )
+            })?;
         outers[owner].1.push(reverse_loop(hole));
     }
     let mut result: Option<K::Shape> = None;
     for (outer, holes) in outers {
         let profile: Profile = std::iter::once(outer).chain(holes).collect();
-        let island = K::prism(&profile, z, height)
-            .map_err(|e| format!("OCCT could not extrude a bin outline: {e}"))?;
+        let island = K::prism(&profile, z, height).staged(Stage::Extrude, "a bin outline")?;
         result = Some(match result {
             Some(body) => K::boolean(&body, &island, Boolean::Fuse)
-                .map_err(|e| format!("OCCT could not join bin islands: {e}"))?,
+                .staged(Stage::Boolean, "two bin islands")?,
             None => island,
         });
     }
-    result.ok_or_else(|| "a bin outline contains no material island".to_string())
+    result.ok_or_else(|| {
+        ModelError::refused(Stage::Profile, "a bin outline contains no material island")
+    })
 }
 
-fn fastener_tools<K: FeatureKernel>(p: &Params, cell: GridCell) -> Result<Vec<K::Shape>, String> {
+fn fastener_tools<K: FeatureKernel>(
+    p: &Params,
+    cell: GridCell,
+) -> Result<Vec<K::Shape>, ModelError> {
     let sections: Vec<(f64, f64)> = match (p.magnet_holes, p.screw_holes) {
         (true, true) => vec![(MAGNET_RADIUS, MAGNET_DEPTH), (SCREW_RADIUS, SCREW_DEPTH)],
         (true, false) => vec![(MAGNET_RADIUS, MAGNET_DEPTH)],
@@ -275,240 +348,9 @@ fn fastener_tools<K: FeatureKernel>(p: &Params, cell: GridCell) -> Result<Vec<K:
                 .loops
                 .remove(0);
             tools.push(
-                K::prism(&vec![loop_], 0.0, depth)
-                    .map_err(|e| format!("OCCT could not extrude a fastener recess: {e}"))?,
+                K::prism(&vec![loop_], 0.0, depth).staged(Stage::Extrude, "a fastener recess")?,
             );
         }
     }
     Ok(tools)
-}
-
-#[cfg(all(test, feature = "occt"))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_bin_is_a_native_valid_body_with_one_material_shell() {
-        let p = Params::default();
-        let bin = build_closed_flat_bin_occt(&p, &p.bins[0].cells, &[], None)
-            .expect("OCCT builds the bin");
-        let shells = bin.shell_volumes().expect("shell volumes");
-        assert_eq!(shells.len(), 1, "the default bin is one printable body");
-        assert!(shells[0] > 0.0, "the default bin shell encloses material");
-        let bounds = bin.bounds().expect("bounds");
-        assert!(
-            (bounds.max[0] - bounds.min[0] - 83.5).abs() < 4e-7
-                && (bounds.max[1] - bounds.min[1] - 83.5).abs() < 4e-7
-                && bounds.min[2].abs() < 2e-7
-                && (bounds.max[2] - p.total_height()).abs() < 2e-7,
-            "the native default bin occupies its declared box, got {bounds:?}"
-        );
-    }
-
-    #[test]
-    fn native_dividers_add_material_between_compartments() {
-        let plain = Params::rect(2, 1);
-        let divided = Params {
-            divider_edges: vec![crate::layout::GridEdge {
-                x: 1,
-                y: 0,
-                orientation: crate::layout::Orientation::V,
-            }],
-            ..plain.clone()
-        };
-        let a =
-            build_closed_flat_bin_occt(&plain, &plain.bins[0].cells, &[], None).expect("plain bin");
-        let b = build_closed_flat_bin_occt(&divided, &divided.bins[0].cells, &[], None)
-            .expect("divided bin");
-        assert!(
-            b.volume().expect("divided volume") > a.volume().expect("plain volume"),
-            "a divider leaves material standing between the two cavities"
-        );
-    }
-
-    #[test]
-    fn native_fastener_recesses_remove_material_from_the_pegs() {
-        let plain = Params::rect(1, 1);
-        let holed = Params {
-            magnet_holes: true,
-            screw_holes: true,
-            ..plain.clone()
-        };
-        let a =
-            build_closed_flat_bin_occt(&plain, &plain.bins[0].cells, &[], None).expect("plain bin");
-        let b =
-            build_closed_flat_bin_occt(&holed, &holed.bins[0].cells, &[], None).expect("holed bin");
-        assert!(
-            b.volume().expect("holed volume") < a.volume().expect("plain volume"),
-            "fastener recesses subtract material from a peg"
-        );
-    }
-
-    #[test]
-    fn native_stated_pockets_leave_everything_else_as_material() {
-        let walked = Params::rect(2, 1);
-        let pocketed = Params {
-            bins: vec![LogicalBin {
-                cells: walked.bins[0].cells.clone(),
-                pockets: vec![Pocket {
-                    x: 10.0,
-                    y: 10.0,
-                    width: 20.0,
-                    depth: 20.0,
-                }],
-                ..Default::default()
-            }],
-            ..walked.clone()
-        };
-        let a = try_build_occt(&walked).expect("walked cavity");
-        let b = try_build_occt(&pocketed).expect("stated pocket");
-        assert!(
-            b.volume().expect("pocketed volume") > a.volume().expect("walked volume"),
-            "a small stated pocket leaves more surrounding material than a cell-wide cavity"
-        );
-    }
-
-    #[test]
-    fn native_full_and_partial_free_form_walls_add_material() {
-        let plain = Params::rect(2, 2);
-        let walled = Params {
-            inner_walls: vec![
-                InnerWall {
-                    x1: 42.0,
-                    y1: 12.0,
-                    x2: 42.0,
-                    y2: 72.0,
-                    width: 2.0,
-                    height: None,
-                },
-                InnerWall {
-                    x1: 12.0,
-                    y1: 42.0,
-                    x2: 72.0,
-                    y2: 42.0,
-                    width: 2.0,
-                    height: Some(6.0),
-                },
-            ],
-            ..plain.clone()
-        };
-        let a = try_build_occt(&plain).expect("plain native bin");
-        let b = try_build_occt(&walled).expect("walled native bin");
-        assert!(
-            b.volume().expect("walled volume") > a.volume().expect("plain volume"),
-            "full- and partial-height walls add material inside the cavity"
-        );
-        assert!(b.is_valid().expect("validity"), "the walled bin is valid");
-    }
-
-    #[test]
-    fn native_wall_opening_removes_material_and_keeps_one_valid_shell() {
-        let closed = Params::rect(1, 1);
-        let opened = Params {
-            open_edges: vec![crate::layout::GridEdge {
-                x: 0,
-                y: 0,
-                orientation: crate::layout::Orientation::H,
-            }],
-            ..closed.clone()
-        };
-        let a = try_build_occt(&closed).expect("closed native bin");
-        let b = try_build_occt(&opened).expect("opened native bin");
-        assert!(
-            b.volume().expect("opened volume") < a.volume().expect("closed volume"),
-            "opening a perimeter wall removes material"
-        );
-        let shells = b.shell_volumes().expect("shell volumes");
-        assert_eq!(shells.len(), 1, "the opened bin remains one body");
-        assert!(shells[0] > 0.0, "its shell still encloses material");
-    }
-
-    #[test]
-    fn native_slope_raises_the_floor_without_changing_the_outer_box() {
-        let flat = Params::rect(2, 1);
-        let sloped = Params {
-            bins: vec![LogicalBin {
-                cells: flat.bins[0].cells.clone(),
-                slope: Some(BinSlope {
-                    angle_deg: 15.0,
-                    dir: SlopeDir::PlusX,
-                }),
-                ..Default::default()
-            }],
-            ..flat.clone()
-        };
-        let a = try_build_occt(&flat).expect("flat native bin");
-        let b = try_build_occt(&sloped).expect("sloped native bin");
-        assert!(
-            b.volume().expect("sloped volume") > a.volume().expect("flat volume"),
-            "raising the cavity floor adds the ramp wedge to the bin"
-        );
-        let flat_bounds = a.bounds().expect("flat bounds");
-        let slope_bounds = b.bounds().expect("sloped bounds");
-        assert!(
-            flat_bounds
-                .min
-                .iter()
-                .chain(&flat_bounds.max)
-                .zip(slope_bounds.min.iter().chain(&slope_bounds.max))
-                .all(|(flat, sloped)| (flat - sloped).abs() < 1e-6),
-            "the ramp changes the cavity and not the outside: {flat_bounds:?} against {slope_bounds:?}"
-        );
-    }
-
-    #[test]
-    fn native_bin_piece_prisms_conserve_the_whole_body() {
-        let p = Params {
-            bins: vec![LogicalBin {
-                cells: vec![GridCell { x: 0, y: 0 }, GridCell { x: 1, y: 0 }],
-                split_lines: vec![crate::layout::SplitLine {
-                    axis: crate::layout::Axis::X,
-                    index: 1,
-                }],
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let whole = try_build_occt(&p).expect("whole native bin");
-        let pieces = try_build_pieces_occt(&p).expect("native pieces");
-        assert_eq!(pieces.len(), 2, "one split line makes two pieces");
-        let sum: f64 = pieces
-            .iter()
-            .map(|piece| piece.solid.volume().expect("piece volume"))
-            .sum();
-        let volume = whole.volume().expect("whole volume");
-        assert!(
-            (sum - volume).abs() < volume * 1e-9,
-            "the pieces hold {sum} mm3 of the whole body's {volume} mm3"
-        );
-    }
-
-    #[test]
-    fn native_baseplate_piece_prisms_keep_the_outer_flange() {
-        let p = Params {
-            mode: Mode::Baseplate,
-            plate_margin_x: 12.0,
-            bins: vec![LogicalBin {
-                cells: vec![GridCell { x: 0, y: 0 }, GridCell { x: 1, y: 0 }],
-                split_lines: vec![crate::layout::SplitLine {
-                    axis: crate::layout::Axis::X,
-                    index: 1,
-                }],
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let whole = try_build_occt(&p).expect("whole native plate");
-        let pieces = try_build_pieces_occt(&p).expect("native plate pieces");
-        assert_eq!(pieces.len(), 2, "one split line makes two plate pieces");
-        let sum: f64 = pieces
-            .iter()
-            .map(|piece| piece.solid.volume().expect("piece volume"))
-            .sum();
-        let volume = whole.volume().expect("whole volume");
-        assert!(
-            (sum - volume).abs() < volume * 1e-9,
-            "the flanged pieces hold {sum} mm3 of the plate's {volume} mm3"
-        );
-    }
 }
