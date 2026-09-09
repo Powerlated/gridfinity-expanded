@@ -1377,7 +1377,6 @@ dependencies = [
 name = "gridfinity-app"
 version = "0.1.0"
 dependencies = [
- "bytemuck",
  "cc",
  "clap",
  "console_error_panic_hook",

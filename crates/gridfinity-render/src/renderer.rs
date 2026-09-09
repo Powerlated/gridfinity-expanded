@@ -394,18 +394,6 @@ impl Renderer {
         encoder.finish()
     }
 
-    /// Returns the prepared display-color texture and its physical screen rectangle
-    /// for consumers that composite the same preview into other presentation surfaces.
-    pub fn presentation(&self) -> Option<(wgpu::TextureView, Viewport)> {
-        let viewport = self.presented?;
-        let source = if self.presented_is_resolved {
-            self.resolved.colour_view()
-        } else {
-            self.scene.colour_view()
-        }?;
-        Some((source.clone(), viewport))
-    }
-
     pub fn blit(
         &mut self,
         device: &wgpu::Device,

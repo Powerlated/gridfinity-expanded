@@ -21,7 +21,6 @@ mod export;
 mod grouping;
 mod icons;
 mod input;
-mod material;
 mod optimize;
 mod report;
 mod settings;
@@ -641,10 +640,22 @@ fn main() -> eframe::Result<()> {
 }
 
 /// Opens the construction debugger, on the given fit when there is one.
+/// Windows defaults to DX12 to avoid the observed Radeon 780M Vulkan device loss
+/// during move/resize; `WGPU_BACKEND` can explicitly select another backend.
 #[cfg(any(not(target_arch = "wasm32"), target_os = "emscripten"))]
 fn window(initial: Option<optimize::View>) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
+        #[cfg(windows)]
+        wgpu_options: egui_wgpu::WgpuConfiguration {
+            wgpu_setup: {
+                let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+                setup.instance_descriptor.backends =
+                    wgpu::Backends::from_env().unwrap_or(wgpu::Backends::DX12);
+                egui_wgpu::WgpuSetup::CreateNew(setup)
+            },
+            ..Default::default()
+        },
         run_and_return: !cfg!(target_os = "emscripten"),
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1200.0, 760.0])
@@ -784,6 +795,20 @@ impl App {
             .wgpu_render_state
             .as_ref()
             .expect("this build requires the wgpu backend");
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let adapter = state.adapter.get_info();
+            eprintln!(
+                "GPU: {} ({:?}, driver {})",
+                adapter.name, adapter.backend, adapter.driver_info
+            );
+            state.device.set_device_lost_callback(move |reason, message| {
+                eprintln!(
+                    "GPU device lost ({reason:?}) on {} ({:?}): {message}",
+                    adapter.name, adapter.backend
+                );
+            });
+        }
         let gpu = Gpu {
             device: state.device.clone(),
             queue: state.queue.clone(),
@@ -1119,7 +1144,6 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let mut changed = false;
         let mut dbg_changed = false;
-        material::install(ui.ctx(), &self.gpu, &self.renderer);
         ui.visuals_mut().override_text_color = Some(theme::color(ui.ctx(), theme::TEXT));
         ui.painter().rect_filled(
             ui.max_rect(),
@@ -1127,7 +1151,7 @@ impl eframe::App for App {
             theme::color(ui.ctx(), theme::DARK_8),
         );
 
-        let header_material = widgets::reserve(ui);
+        let header_surface = widgets::reserve(ui);
         let header = egui::Panel::top("header")
             .exact_size(theme::HEADER_HEIGHT)
             .frame(
@@ -1138,14 +1162,12 @@ impl eframe::App for App {
             .show(ui, |ui| self.header(ui));
         widgets::place(
             ui,
-            header_material,
+            header_surface,
             header.response.rect,
-            material::Glass::panel(ui.ctx())
-                .with_radius(0)
-                .flat(),
+            widgets::Surface::panel(ui.ctx()).with_radius(0).flat(),
         );
 
-        let sidebar_material = widgets::reserve(ui);
+        let sidebar_surface = widgets::reserve(ui);
         let sidebar = egui::Panel::left("sidebar")
             .resizable(true)
             .show_separator_line(false)
@@ -1162,12 +1184,12 @@ impl eframe::App for App {
             });
         widgets::place(
             ui,
-            sidebar_material,
+            sidebar_surface,
             sidebar.response.rect.shrink(f32::from(theme::PANEL_INSET)),
-            material::Glass::panel(ui.ctx()),
+            widgets::Surface::panel(ui.ctx()),
         );
 
-        let settings_material = widgets::reserve(ui);
+        let settings_surface = widgets::reserve(ui);
         let settings = egui::Panel::right("settings")
             .resizable(true)
             .show_separator_line(false)
@@ -1190,9 +1212,9 @@ impl eframe::App for App {
             });
         widgets::place(
             ui,
-            settings_material,
+            settings_surface,
             settings.response.rect.shrink(f32::from(theme::PANEL_INSET)),
-            material::Glass::panel(ui.ctx()),
+            widgets::Surface::panel(ui.ctx()),
         );
 
         if changed {
@@ -1350,7 +1372,7 @@ impl App {
             &child,
             cluster,
             body.expand(inset),
-            material::Glass::chrome(child.ctx()),
+            widgets::Surface::toolbar(child.ctx()),
         );
     }
 

@@ -14,6 +14,7 @@ pub enum Icon {
     Pieces,
     Copy,
     Close,
+    Check,
     Plus,
     Minus,
     ChevronDown,
@@ -42,6 +43,7 @@ pub fn paint_in(ui: &egui::Ui, rect: Rect, icon: Icon, ink: Color32) {
         ));
     };
     match icon {
+        Icon::Check => path(&[(0.20, 0.51), (0.41, 0.72), (0.80, 0.28)]),
         Icon::Export => {
             path(&[
                 (0.3, 0.43),

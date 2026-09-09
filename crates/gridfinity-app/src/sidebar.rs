@@ -320,11 +320,11 @@ fn row(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
                 body(ui);
             });
         });
-    widgets::place_vibrant(
+    widgets::place_control(
         ui,
         slot,
         out.response.rect,
         theme::GROUP_RADIUS,
-        theme::VIBRANT_RECESS,
+        theme::color(ui.ctx(), theme::DARK_8),
     );
 }

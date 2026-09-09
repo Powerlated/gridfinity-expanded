@@ -111,41 +111,7 @@ pub const SQUIRCLE_EXTENT: f32 = 1.2;
 /// duration the platform's own light/dark transition runs for.
 pub const THEME_FADE: f32 = 0.32;
 
-/// Gaussian standard deviation in logical pixels applied to the scene beneath a material.
-pub const MATERIAL_BLUR: f32 = 16.0;
-/// Linear dimension reduction used by the shared scene blur.
-pub const MATERIAL_DOWNSAMPLE: u32 = 4;
-
-/// Opacity of the appearance tint each nesting level lays over the live scene.
-/// A material always samples the scene rather than the surface it sits on, so a
-/// nested level reads as a layer only while its tint is the heavier one.
-pub const PANEL_TINT: f32 = 0.55;
-pub const CHROME_TINT: f32 = 0.48;
-/// What a light surface adds to that. Its backdrop is the same scene either
-/// way, and a pale tint covers a dark scene less than a dark tint covers a
-/// bright one, so without the boost the light appearance reads as grey glass.
-pub const LIGHT_TINT_BOOST: f32 = 0.14;
-
-/// Width in logical pixels of the refracting band inside a material's rim.
-pub const MATERIAL_BEVEL: f32 = 13.0;
-/// Largest backdrop displacement in logical pixels, reached at the rim itself.
-pub const MATERIAL_REFRACTION: f32 = 9.0;
-/// Depth of the shading just inside the rim away from the light.
-pub const MATERIAL_INNER_SHADOW: f32 = 0.55;
-/// Saturation applied to the blurred backdrop before it is tinted, which is
-/// what keeps text legible over a scene rather than opacity.
-pub const MATERIAL_SATURATION: f32 = 1.30;
-/// Exponent applied to the backdrop after that, compressing highlights under a
-/// dark surface and lifting shadows under a light one, so the ink of either
-/// appearance keeps its contrast over a scene of any brightness.
-pub const MATERIAL_DARK_VIBRANCY: f32 = 1.15;
-pub const MATERIAL_LIGHT_VIBRANCY: f32 = 0.87;
-/// Strength of the bright rim used by a dark material at its rounded edge.
-pub const MATERIAL_DARK_EDGE: f32 = 0.34;
-/// Strength of the bright rim used by a light material at its rounded edge.
-pub const MATERIAL_LIGHT_EDGE: f32 = 0.46;
-
-/// Soft shadows separating each material layer from what it floats over.
+/// Soft shadows separating panels from the canvas.
 pub const PANEL_SHADOW: egui::Shadow = egui::Shadow {
     offset: [0, 8],
     blur: 28,
@@ -169,21 +135,6 @@ pub const CONTROL_HEIGHT: f32 = 26.0;
 pub const CONTROL_PADDING_X: f32 = 10.0;
 pub const CONTROL_ICON_GAP: f32 = 5.0;
 pub const SEGMENT_INSET: i8 = 2;
-/// Coverage of a control's vibrant fill over the sheet it stands on, at rest,
-/// under the pointer and while held. Apple's rule is that Liquid Glass does not
-/// stack: a control on a glass sheet is a fill lifted out of the sheet's own
-/// colour, and only a sheet floating over content is glass itself.
-pub const VIBRANT_FILL: f32 = 0.55;
-pub const VIBRANT_HOVER: f32 = 0.75;
-pub const VIBRANT_PRESSED: f32 = 0.92;
-/// Coverage of a recessed fill -- a segmented track, a numeric well -- which
-/// reads as cut into the sheet rather than raised off it.
-pub const VIBRANT_RECESS: f32 = 0.40;
-/// The specular hairline along a vibrant fill's lit edge, and the hairline that
-/// closes its outline.
-pub const VIBRANT_EDGE: Color32 = Color32::from_rgba_premultiplied(46, 46, 46, 46);
-pub const VIBRANT_BORDER: f32 = 0.55;
-
 /// Overlay scrollbar metrics in logical pixels: the bar rides over the content
 /// and shows nothing at all until the pointer is in the scroll area.
 pub const SCROLLBAR_WIDTH: f32 = 8.0;
@@ -240,12 +191,6 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
         return b;
     }
     Color32::from(egui::Rgba::from(a) * (1.0 - t) + egui::Rgba::from(b) * t)
-}
-
-/// The same blend between two plain quantities -- a tint's coverage, a rim's
-/// strength -- so a material crosses the appearance change with its colours.
-pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t.clamp(0.0, 1.0)
 }
 
 /// Maps dark surface and foreground tokens to their light appearance counterparts.

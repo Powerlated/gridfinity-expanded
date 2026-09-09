@@ -1,39 +1,74 @@
-//! Shared Apple-style window controls, form fields, switches, segmented choices,
+//! Shared window controls, form fields, switches, segmented choices,
 //! inspector groups and editor drawing helpers. The desktop and browser panels
 //! use the same controls, with appearance and dimensions supplied by `theme` and
 //! native window gestures included only on desktop.
 //!
-//! Two kinds of surface are drawn here and the split between them is Apple's:
-//! **Liquid Glass does not stack**, so a `material::Glass` layer is reserved for
-//! a *sheet* floating over content -- the header, the two panels, the tool
-//! cluster over the 3D view, a pop-up menu -- and everything standing on one is
-//! a **vibrant fill**, the sheet's own colour lifted, closed by a hairline and
-//! lit along its top edge. `reserve` books a paint slot before a container's
-//! contents are laid out and `place`/`place_vibrant` fill it once the
-//! container's rectangle is known; `vibrant` paints a control whose rectangle
-//! was allocated first. A glass sheet needs a GPU source installed on the
-//! context; without one -- every headless test -- it falls back to an opaque
-//! rounded fill of its own tint, so every control is drawable, hit-testable and
-//! testable with no preview behind it.
+//! Panels and controls use opaque semantic colors. `reserve` books a paint slot
+//! before a container's contents are laid out and `place` fills it once the
+//! container's rectangle is known.
 
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, Pos2, Response, RichText, Stroke};
 
-use crate::{icons, material, squircle, theme};
+use crate::{icons, squircle, theme};
 
-/// The whole of one glass surface as a single shape: its drop shadow and then
-/// the surface, or an opaque rounded fill of the same tint and radius where no
-/// preview is installed on `ctx`.
-pub fn glass_shape(ctx: &egui::Context, rect: egui::Rect, glass: material::Glass) -> egui::Shape {
-    let radius = CornerRadius::same(glass.radius);
-    let mut shapes = Vec::new();
-    if glass.shadow.blur > 0 || glass.shadow.spread > 0 {
-        shapes.push(egui::Shape::from(glass.shadow.as_shape(rect, radius)));
+/// The visual treatment for an opaque panel or floating toolbar.
+#[derive(Clone, Copy)]
+pub struct Surface {
+    radius: u8,
+    fill: Color32,
+    shadow: egui::Shadow,
+}
+
+impl Surface {
+    pub fn panel(ctx: &egui::Context) -> Self {
+        Self {
+            radius: theme::PANEL_RADIUS,
+            fill: theme::color(ctx, theme::BODY),
+            shadow: theme::PANEL_SHADOW,
+        }
     }
-    shapes.push(
-        material::layer(ctx, rect, glass).unwrap_or_else(|| {
-            squircle::shape(rect, f32::from(glass.radius), glass.tint, Stroke::NONE)
-        }),
-    );
+
+    pub fn toolbar(ctx: &egui::Context) -> Self {
+        Self {
+            radius: theme::TOOLBAR_RADIUS,
+            fill: theme::color(ctx, theme::SURFACE),
+            shadow: theme::CHROME_SHADOW,
+        }
+    }
+
+    pub fn menu(ctx: &egui::Context) -> Self {
+        Self {
+            radius: theme::GROUP_RADIUS,
+            fill: theme::color(ctx, theme::SURFACE),
+            shadow: theme::PANEL_SHADOW,
+        }
+    }
+
+    pub fn with_radius(self, radius: u8) -> Self {
+        Self { radius, ..self }
+    }
+
+    pub fn flat(self) -> Self {
+        Self {
+            shadow: egui::Shadow::NONE,
+            ..self
+        }
+    }
+}
+
+/// Draws one opaque surface, including its optional elevation shadow.
+pub fn surface_shape(ctx: &egui::Context, rect: egui::Rect, surface: Surface) -> egui::Shape {
+    let radius = CornerRadius::same(surface.radius);
+    let mut shapes = Vec::new();
+    if surface.shadow.blur > 0 || surface.shadow.spread > 0 {
+        shapes.push(egui::Shape::from(surface.shadow.as_shape(rect, radius)));
+    }
+    shapes.push(squircle::shape(
+        rect,
+        f32::from(surface.radius),
+        surface.fill,
+        Stroke::new(theme::HAIRLINE, theme::color(ctx, theme::BORDER)),
+    ));
     egui::Shape::Vec(shapes)
 }
 
@@ -44,86 +79,60 @@ pub fn reserve(ui: &egui::Ui) -> egui::layers::ShapeIdx {
 }
 
 /// Fills a booked slot once the container's rectangle is known.
-pub fn place(
-    ui: &egui::Ui,
-    slot: egui::layers::ShapeIdx,
-    rect: egui::Rect,
-    glass: material::Glass,
-) {
-    ui.painter().set(slot, glass_shape(ui.ctx(), rect, glass));
+pub fn place(ui: &egui::Ui, slot: egui::layers::ShapeIdx, rect: egui::Rect, surface: Surface) {
+    ui.painter()
+        .set(slot, surface_shape(ui.ctx(), rect, surface));
 }
 
-/// Paints a vibrant fill over `rect`: the surface's own colour lifted out of the
-/// sheet behind it, closed by a hairline and lit by a specular line along its
-/// top edge. This is what a control standing on a glass sheet is made of --
-/// Liquid Glass does not stack, so only a sheet floating over content is glass.
-fn vibrant_shape(ctx: &egui::Context, rect: egui::Rect, radius: u8, fill: Color32) -> egui::Shape {
-    let lip = f32::from(radius) * theme::SQUIRCLE_EXTENT;
-    egui::Shape::Vec(vec![
-        squircle::shape(
-            rect,
-            f32::from(radius),
-            fill,
-            Stroke::new(
-                theme::HAIRLINE,
-                theme::color(ctx, theme::BORDER).gamma_multiply(theme::VIBRANT_BORDER),
-            ),
-        ),
-        egui::Shape::line_segment(
-            [
-                egui::pos2(rect.left() + lip, rect.top() + theme::HAIRLINE),
-                egui::pos2(rect.right() - lip, rect.top() + theme::HAIRLINE),
-            ],
-            Stroke::new(theme::HAIRLINE, theme::VIBRANT_EDGE),
-        ),
-    ])
+/// Draws an opaque control surface with the shared border treatment.
+fn control_shape(ctx: &egui::Context, rect: egui::Rect, radius: u8, fill: Color32) -> egui::Shape {
+    squircle::shape(
+        rect,
+        f32::from(radius),
+        fill,
+        Stroke::new(theme::HAIRLINE, theme::color(ctx, theme::BORDER)),
+    )
 }
 
-/// That fill, painted immediately.
-fn vibrant(ui: &egui::Ui, rect: egui::Rect, radius: u8, fill: Color32) {
-    ui.painter().add(vibrant_shape(ui.ctx(), rect, radius, fill));
+fn paint_control(ui: &egui::Ui, rect: egui::Rect, radius: u8, fill: Color32) {
+    ui.painter()
+        .add(control_shape(ui.ctx(), rect, radius, fill));
 }
 
-/// That fill into a slot booked before a container's contents were laid out.
-pub fn place_vibrant(
+/// Paints an opaque control surface into a previously reserved slot.
+pub fn place_control(
     ui: &egui::Ui,
     slot: egui::layers::ShapeIdx,
     rect: egui::Rect,
     radius: u8,
-    coverage: f32,
+    fill: Color32,
 ) {
-    let fill = theme::color(ui.ctx(), theme::DARK_5).gamma_multiply(coverage);
     ui.painter()
-        .set(slot, vibrant_shape(ui.ctx(), rect, radius, fill));
+        .set(slot, control_shape(ui.ctx(), rect, radius, fill));
 }
 
 /// The coverage a control's fill takes from its response: heavier under the
 /// pointer, heavier still while it is held.
 fn control_fill(ui: &egui::Ui, response: &Response) -> Color32 {
-    let coverage = if response.is_pointer_button_down_on() {
-        theme::VIBRANT_PRESSED
+    let color = if response.is_pointer_button_down_on() {
+        theme::DARK_4
     } else if response.hovered() {
-        theme::VIBRANT_HOVER
+        theme::DARK_5
     } else {
-        theme::VIBRANT_FILL
+        theme::SURFACE
     };
-    theme::color(ui.ctx(), theme::DARK_5).gamma_multiply(coverage)
+    theme::color(ui.ctx(), color)
 }
 
 /// The fill of a control carrying the current choice, which is the accent at the
 /// same coverages rather than the sheet's own colour.
-fn selected_fill(response: &Response, accent: Color32) -> Color32 {
-    let coverage = if response.hovered() {
-        1.0
-    } else {
-        theme::VIBRANT_PRESSED
-    };
-    accent.gamma_multiply(coverage)
+fn selected_fill(accent: Color32) -> Color32 {
+    accent
 }
 
 /// The fill of a well or a track, which reads as cut into the sheet.
 fn recessed_fill(ui: &egui::Ui) -> Color32 {
-    theme::color(ui.ctx(), theme::DARK_8).gamma_multiply(theme::VIBRANT_RECESS)
+    theme::color(ui.ctx(), theme::DARK_8)
 }
 
 /// The accent halo a keyboard-focused control stands in, drawn outside its own
@@ -149,7 +158,7 @@ fn control_ink(ui: &egui::Ui, selected: bool) -> Color32 {
     }
 }
 
-/// Returns a square glass toolbar action carrying `icon` alone, named `text` to
+/// Returns a square toolbar action carrying `icon` alone, named `text` to
 /// the accessibility tree and in its tooltip.
 pub fn toolbar_button(ui: &mut egui::Ui, icon: icons::Icon, text: &str) -> Response {
     let size = egui::Vec2::splat(theme::TOOLBAR_CONTROL_HEIGHT);
@@ -157,7 +166,7 @@ pub fn toolbar_button(ui: &mut egui::Ui, icon: icons::Icon, text: &str) -> Respo
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), text));
     let radius = theme::capsule(size.y);
-    vibrant(ui, rect, radius, control_fill(ui, &response));
+    paint_control(ui, rect, radius, control_fill(ui, &response));
     icons::paint(ui, rect, icon);
     focus_ring(ui, &response, rect, radius);
     response.on_hover_text(text)
@@ -171,18 +180,18 @@ pub fn toggle_button(ui: &mut egui::Ui, icon: icons::Icon, text: &str, on: bool)
     response
         .widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), on, text));
     let fill = if on {
-        selected_fill(&response, theme::color(ui.ctx(), theme::BLUE))
+        selected_fill(theme::color(ui.ctx(), theme::BLUE))
     } else {
         control_fill(ui, &response)
     };
     let radius = theme::capsule(size.y);
-    vibrant(ui, rect, radius, fill);
+    paint_control(ui, rect, radius, fill);
     icons::paint_in(ui, rect, icon, control_ink(ui, on));
     focus_ring(ui, &response, rect, radius);
     response.on_hover_text(text)
 }
 
-/// Returns a glass push button carrying `text`, and `icon` before it when one is
+/// Returns a push button carrying `text`, and `icon` before it when one is
 /// supplied. The capsule is as wide as its content and as tall as every other
 /// control, so a row of them shares one baseline.
 pub fn push_button(ui: &mut egui::Ui, icon: Option<icons::Icon>, text: &str) -> Response {
@@ -200,7 +209,7 @@ pub fn push_button(ui: &mut egui::Ui, icon: Option<icons::Icon>, text: &str) -> 
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), text));
     let radius = theme::capsule(size.y);
-    vibrant(ui, rect, radius, control_fill(ui, &response));
+    paint_control(ui, rect, radius, control_fill(ui, &response));
     if let Some(icon) = icon {
         let box_rect = egui::Rect::from_center_size(
             egui::pos2(
@@ -231,7 +240,7 @@ pub fn icon_button(ui: &mut egui::Ui, icon: icons::Icon, text: &str) -> Response
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), text));
     let radius = theme::capsule(size.y);
-    vibrant(ui, rect, radius, control_fill(ui, &response));
+    paint_control(ui, rect, radius, control_fill(ui, &response));
     icons::paint(ui, rect, icon);
     focus_ring(ui, &response, rect, radius);
     response.on_hover_text(text)
@@ -565,7 +574,7 @@ pub fn slider_field<T: egui::emath::Numeric>(
     changed
 }
 
-/// A number typed or dragged in its own glass well, `width` logical pixels wide
+/// A number typed or dragged in its own well, `width` logical pixels wide
 /// and stepping by `speed` per pixel of drag. Returns the drag's response, so a
 /// caller accumulates `changed |= number_field(..).changed()`.
 pub fn number_field<T: egui::emath::Numeric>(
@@ -604,7 +613,7 @@ pub fn number_field<T: egui::emath::Numeric>(
             recessed_fill(ui),
             Stroke::new(
                 theme::HAIRLINE,
-                theme::color(ui.ctx(), theme::BORDER).gamma_multiply(theme::VIBRANT_BORDER),
+                theme::color(ui.ctx(), theme::BORDER),
             ),
         ),
     );
@@ -612,8 +621,7 @@ pub fn number_field<T: egui::emath::Numeric>(
     response
 }
 
-/// A macOS pop-up button: the current choice in a glass capsule with the
-/// up/down chevron pair, opening a glass menu of `options` beneath it. Returns
+/// A pop-up button showing the current choice and an up/down chevron pair. Returns
 /// the option chosen this frame and `None` on every other frame.
 pub fn popup_button<T: Clone>(
     ui: &mut egui::Ui,
@@ -633,7 +641,7 @@ pub fn popup_button<T: Clone>(
         egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, ui.is_enabled(), selected)
     });
     let radius = theme::capsule(rect.height());
-    vibrant(ui, rect, radius, control_fill(ui, &response));
+    paint_control(ui, rect, radius, control_fill(ui, &response));
     let galley = ui.painter().layout_no_wrap(selected.to_owned(), font, ink);
     ui.painter().galley(
         egui::pos2(
@@ -673,14 +681,13 @@ pub fn popup_button<T: Clone>(
             let rect = ui
                 .min_rect()
                 .expand(f32::from(theme::SEGMENT_INSET));
-            place(ui, slot, rect, material::Glass::chrome(ui.ctx()).with_radius(theme::GROUP_RADIUS));
+            place(ui, slot, rect, Surface::menu(ui.ctx()));
         });
     picked
 }
 
-/// One row of a pop-up menu: full width, its label at the capsule's own inset,
-/// filled with the accent while the pointer is over it or it is the current
-/// choice. Returns the row's click response.
+/// A full-width menu row with a leading checkmark for the current choice and
+/// an accent highlight for hover or keyboard focus. Returns its click response.
 fn menu_row(ui: &mut egui::Ui, text: &str, selected: bool) -> Response {
     let font = egui::TextStyle::Button.resolve(ui.style());
     let (rect, response) = ui.allocate_exact_size(
@@ -690,7 +697,7 @@ fn menu_row(ui: &mut egui::Ui, text: &str, selected: bool) -> Response {
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, text)
     });
-    let highlighted = response.hovered() || selected;
+    let highlighted = response.hovered() || response.has_focus();
     if highlighted {
         ui.painter().add(squircle::shape(
             rect,
@@ -700,10 +707,24 @@ fn menu_row(ui: &mut egui::Ui, text: &str, selected: bool) -> Response {
         ));
     }
     let ink = control_ink(ui, highlighted);
+    if selected {
+        icons::paint_in(
+            ui,
+            egui::Rect::from_center_size(
+                egui::pos2(
+                    rect.left() + theme::CONTROL_PADDING_X + theme::ICON_SIZE / 2.0,
+                    rect.center().y,
+                ),
+                egui::Vec2::splat(theme::ICON_SIZE),
+            ),
+            icons::Icon::Check,
+            ink,
+        );
+    }
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font, ink);
     ui.painter().galley(
         egui::pos2(
-            rect.left() + theme::CONTROL_PADDING_X,
+            rect.left() + theme::CONTROL_PADDING_X + theme::ICON_SIZE + theme::CONTROL_ICON_GAP,
             rect.center().y - galley.size().y / 2.0,
         ),
         galley,
@@ -737,7 +758,7 @@ pub fn status_banner(ui: &mut egui::Ui, ok: bool, text: &str) {
         });
 }
 
-/// One section of the settings accordion: a glass group holding a semibold name,
+/// One section of the settings accordion: a group holding a semibold name,
 /// a disclosure chevron at its trailing edge, and `body` when it is open.
 pub fn section<R>(
     ui: &mut egui::Ui,
@@ -807,18 +828,18 @@ pub fn section<R>(
             state.store(ui.ctx());
             out
         });
-    place_vibrant(
+    place_control(
         ui,
         slot,
         out.response.rect,
         theme::GROUP_RADIUS,
-        theme::VIBRANT_FILL,
+        theme::color(ui.ctx(), theme::SURFACE),
     );
     ui.add_space(theme::GROUP_GAP);
     out.inner
 }
 
-/// A bin button: the bin's own colour as a dot, then its name, on a glass
+/// A bin button: the bin's own colour as a dot, then its name, on a
 /// capsule tinted with that colour while it is the active bin. The counterpart
 /// of `ShapeTab`'s bin buttons and their `leftSection` swatch.
 pub fn swatch_button(ui: &mut egui::Ui, selected: bool, color: Color32, text: &str) -> Response {
@@ -837,11 +858,11 @@ pub fn swatch_button(ui: &mut egui::Ui, selected: bool, color: Color32, text: &s
     });
     let radius = theme::capsule(size.y);
     let fill = if selected {
-        selected_fill(&response, color)
+        selected_fill(color)
     } else {
         control_fill(ui, &response)
     };
-    vibrant(ui, rect, radius, fill);
+    paint_control(ui, rect, radius, fill);
     ui.painter().circle_filled(
         Pos2::new(rect.left() + theme::CONTROL_PADDING_X + DOT_R, rect.center().y),
         DOT_R,
@@ -856,8 +877,8 @@ pub fn swatch_button(ui: &mut egui::Ui, selected: bool, color: Color32, text: &s
     response
 }
 
-/// A segmented row of mutually exclusive choices, as macOS's own: a recessed
-/// glass track with one raised glass cell carrying the current choice. Cells are
+/// A segmented row of mutually exclusive choices with one raised cell carrying
+/// the current choice. Cells are
 /// equal width, filling `ui` when `full_width` and sized to their widest label
 /// when not.
 ///
@@ -958,22 +979,24 @@ pub fn segmented<T: PartialEq + Copy>(
             egui::vec2(cell, theme::CONTROL_HEIGHT),
         );
         if selected {
-            vibrant(
+            paint_control(
                 ui,
                 cell_rect,
                 cell_radius,
-                theme::color(ui.ctx(), theme::DARK_5)
-                    .gamma_multiply(if hovered == Some(index) {
-                        theme::VIBRANT_PRESSED
+                theme::color(
+                    ui.ctx(),
+                    if hovered == Some(index) {
+                        theme::DARK_4
                     } else {
-                        theme::VIBRANT_HOVER
-                    }),
+                        theme::DARK_5
+                    },
+                ),
             );
         } else if hovered == Some(index) {
             ui.painter().add(squircle::shape(
                 cell_rect,
                 f32::from(cell_radius),
-                theme::color(ui.ctx(), theme::DARK_5).gamma_multiply(theme::VIBRANT_RECESS),
+                theme::color(ui.ctx(), theme::DARK_6),
                 Stroke::NONE,
             ));
         }
@@ -1286,20 +1309,21 @@ mod tests {
     }
 
     #[test]
-    fn a_headless_surface_paints_its_tint_rather_than_nothing() {
+    fn a_surface_paints_its_opaque_fill() {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
         let rect = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(100.0, 40.0));
-        let glass = material::Glass::panel(&ctx);
-        let egui::Shape::Vec(shapes) = glass_shape(&ctx, rect, glass) else {
-            panic!("a glass surface is its shadow and its own surface");
+        let surface = Surface::panel(&ctx);
+        assert_eq!(surface.fill.a(), 255, "panel surfaces remain fully opaque");
+        let egui::Shape::Vec(shapes) = surface_shape(&ctx, rect, surface) else {
+            panic!("a panel surface is its shadow and fill");
         };
         assert!(
             shapes.iter().any(|shape| matches!(
                 shape,
-                egui::Shape::Path(path) if path.fill == glass.tint
+                egui::Shape::Path(path) if path.fill == surface.fill
             )),
-            "with no preview installed the surface falls back to its own opaque tint"
+            "the surface paints its opaque fill"
         );
     }
 }

@@ -3,9 +3,8 @@
 //! curvature jumping from zero to `1/r`, and the eye reads that discontinuity as
 //! a pinch; a superellipse quarter meets the same run with curvature zero, which
 //! is the property Apple's continuous corner is defined by. One exponent and one
-//! extent describe every corner in the window, and both the painter here and the
-//! glass shader in `material.wgsl` build their corners from them, so a control's
-//! painted outline and the surface refracting behind it are the same shape.
+//! extent describe every corner in the window so controls and panels share the
+//! same geometry.
 
 use eframe::egui::{self, Color32, Pos2, Rect, Shape, Stroke};
 
