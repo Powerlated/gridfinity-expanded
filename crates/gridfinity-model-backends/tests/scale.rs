@@ -12,10 +12,8 @@ use std::time::Instant;
 fn try_build(
     params: &Params,
 ) -> Result<gridfinity_brep::topo::Solid, gridfinity_model::ModelError> {
-    gridfinity_model::gridfinity::try_build_features::<gridfinity_model_backends::AnalyticFeatures>(
-        params,
-    )
-    .map(gridfinity_brep::Shape::into_solid)
+    gridfinity_model_backends::try_build::<gridfinity_model_backends::AnalyticFeatures>(params)
+        .map(gridfinity_brep::Shape::into_solid)
 }
 fn blob(w: i32, h: i32) -> Vec<GridCell> {
     let mut cells = Vec::new();

@@ -17,12 +17,12 @@ use gridfinity_brep::region2d::set_verify_prune;
 use gridfinity_brep::split::{Side, trim_half_space};
 use gridfinity_brep::tess::tessellate;
 use gridfinity_brep::topo::Solid;
-use gridfinity_model::gridfinity::{self, InnerWall, Params};
+use gridfinity_model::gridfinity::{InnerWall, Params};
 use std::collections::HashMap;
 
 /// Builds analytic features and exposes topology only to kernel tests.
 fn build(params: &Params) -> Solid {
-    gridfinity::try_build_features::<gridfinity_model_backends::AnalyticFeatures>(params)
+    gridfinity_model_backends::try_build::<gridfinity_model_backends::AnalyticFeatures>(params)
         .expect("analytic features build the bin fixture")
         .into_solid()
 }

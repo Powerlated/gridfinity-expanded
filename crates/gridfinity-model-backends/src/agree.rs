@@ -24,9 +24,8 @@
 //! they mean different things: either one kernel could not build the body at
 //! all, or both built one and they are not the same body.
 
-use crate::{AnalyticFeatures, OcctFeatures};
+use crate::{AnalyticFeatures, FeatureKernel, OcctFeatures};
 use gridfinity_model::Params;
-use gridfinity_model::kernel::FeatureKernel;
 use gridfinity_model::subbin::SubbinSpec;
 
 /// How far apart the two bodies' extents may sit, in millimetres.
@@ -228,12 +227,11 @@ fn describe<K: FeatureKernel>(what: &str, shape: &K::Shape) -> Geometry {
 
 /// Builds `params` through both kernels and describes each result.
 pub fn measure_params(what: &str, params: &Params) -> Agreement {
-    use gridfinity_model::gridfinity::try_build_features;
     let a = attempt(what, "analytic", "building", || {
-        try_build_features::<AnalyticFeatures>(params).map_err(|e| e.to_string())
+        crate::try_build::<AnalyticFeatures>(params).map_err(|e| e.to_string())
     });
     let o = attempt(what, "occt", "building", || {
-        try_build_features::<OcctFeatures>(params).map_err(|e| e.to_string())
+        crate::try_build::<OcctFeatures>(params).map_err(|e| e.to_string())
     });
     Agreement {
         analytic: describe::<AnalyticFeatures>(what, &a),
@@ -243,12 +241,11 @@ pub fn measure_params(what: &str, params: &Params) -> Agreement {
 
 /// Builds `spec` through both kernels and describes each result.
 pub fn measure_subbin(what: &str, spec: &SubbinSpec) -> Agreement {
-    use gridfinity_model::subbin::build_subbin_features;
     let a = attempt(what, "analytic", "building", || {
-        build_subbin_features::<AnalyticFeatures>(spec).map_err(|e| e.to_string())
+        crate::build_subbin::<AnalyticFeatures>(spec).map_err(|e| e.to_string())
     });
     let o = attempt(what, "occt", "building", || {
-        build_subbin_features::<OcctFeatures>(spec).map_err(|e| e.to_string())
+        crate::build_subbin::<OcctFeatures>(spec).map_err(|e| e.to_string())
     });
     Agreement {
         analytic: describe::<AnalyticFeatures>(what, &a),

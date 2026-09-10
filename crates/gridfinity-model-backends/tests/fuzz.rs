@@ -808,7 +808,7 @@ fn check(c: &Case) -> Result<(), String> {
         let mut meshes: Vec<Mesh> = Vec::new();
         let mut carved = 0.0;
         for (i, piece) in pieces.iter().enumerate() {
-            let solid = match gridfinity::carve_to_cells_features::<
+            let solid = match gridfinity_model_backends::carve_to_cells::<
                 gridfinity_model_backends::AnalyticFeatures,
             >(&whole, c.params.pitch, &bin.cells, piece)
             {

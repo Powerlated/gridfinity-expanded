@@ -32,8 +32,8 @@ use gridfinity_model::gridfinity::BinPiece;
 use gridfinity_model::gridfinity::{self, LogicalBin, Mode, Params, Pocket};
 use gridfinity_model::layout::{GridCell, Piece, SplitLine, partition_cells};
 use gridfinity_model::printers::{compute_auto_split_lines, compute_staggered_split_lines};
-use gridfinity_model::subbin::build_subbin_features as build_subbin;
 use gridfinity_model::subbin::{SubbinSpec, buildable_interior_corner};
+use gridfinity_model_backends::build_subbin;
 use gridfinity_model_backends::{MeshKernel, OcctFeatures, both_kernels};
 use gridfinity_project::drawer::{
     DrawerGrid, MAX_GRID, cavity_region, drawer_cells, drawer_grid, packing_area, packing_inset,
@@ -1454,7 +1454,7 @@ fn fit<K: MeshKernel>(spec: Spec, mode: FitMode) -> Result<Run<K>, String> {
     }
     let cells = drawer_cells(grid);
     let area = packing_area(grid, spec.wall_thickness, spec.pitch);
-    let floor_fillet = spec.built_floor_fillet();
+    let floor_fillet = spec.floor_fillet();
     let claim_margin = claim_input(&spec, area, floor_fillet, Vec::new(), spec.effort).margin();
 
     let started = Instant::now();
@@ -1511,10 +1511,10 @@ fn fit<K: MeshKernel>(spec: Spec, mode: FitMode) -> Result<Run<K>, String> {
         .then(|| baseplate_params(&spec, grid, &cells, &plate_split_lines));
 
     let started = Instant::now();
-    let pieces = gridfinity::try_build_pieces_features::<K>(&params)?;
+    let pieces = gridfinity_model_backends::try_build_pieces::<K>(&params)?;
     let blends = BlendReport::default();
     let baseplate = match &plate_params {
-        Some(plate) => gridfinity::try_build_pieces_features::<K>(plate)?,
+        Some(plate) => gridfinity_model_backends::try_build_pieces::<K>(plate)?,
         None => Vec::new(),
     };
     let subbins = build_subbins(&spec, &result, &bins, floor_fillet)?;

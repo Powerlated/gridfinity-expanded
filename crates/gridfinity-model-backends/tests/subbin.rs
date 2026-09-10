@@ -7,19 +7,19 @@
 //! and say so. That is a limit of what the trait can ask, not a kernel excused
 //! from a check.
 
-use gridfinity_model::kernel::FeatureKernel;
-use gridfinity_model::subbin::{SubbinSpec, build_subbin_features};
+use gridfinity_model::subbin::SubbinSpec;
 use gridfinity_model::{ModelError, Stage};
+use gridfinity_model_backends::FeatureKernel;
 use gridfinity_model_backends::{AnalyticFeatures, both_kernels};
 use gridfinity_sketch::math::Vec3;
 
 fn build<K: FeatureKernel>(spec: &SubbinSpec) -> Result<K::Shape, ModelError> {
-    build_subbin_features::<K>(spec)
+    gridfinity_model_backends::build_subbin::<K>(spec)
 }
 
 /// The same insert as a `gridfinity-brep` solid, for the topology tests only.
 fn analytic_solid(spec: &SubbinSpec) -> gridfinity_brep::topo::Solid {
-    build_subbin_features::<AnalyticFeatures>(spec)
+    gridfinity_model_backends::build_subbin::<AnalyticFeatures>(spec)
         .expect("the fixture is a buildable insert")
         .into_solid()
 }

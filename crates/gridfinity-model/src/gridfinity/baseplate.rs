@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::error::ModelError;
+use crate::program::{ProgramBuilder, ShapeId};
 use crate::layout::{GridCell, GridFootprint};
 use gridfinity_sketch::math::Vec2;
 use gridfinity_sketch::nesting::containment;
@@ -85,11 +86,12 @@ pub(super) fn plate_cell_rect(
 /// The plate declared by `p`: one rounded outline prism
 /// per connected island, holed by the traced voids and by one four-section peg
 /// socket per cell, with disjoint islands fused into the returned shape.
-pub(super) fn build_baseplate_features<K: crate::kernel::FeatureKernel>(
+pub(super) fn plan_baseplate(
+    program: &mut ProgramBuilder,
     p: &Params,
-) -> Result<K::Shape, ModelError> {
-    use crate::error::{Stage, Staged};
-    use crate::kernel::{Boolean, Profile};
+) -> Result<ShapeId, ModelError> {
+    use crate::error::Stage;
+    use crate::program::{Boolean, Profile};
 
     let cells = p.all_cells();
     if cells.is_empty() {
@@ -138,7 +140,7 @@ pub(super) fn build_baseplate_features<K: crate::kernel::FeatureKernel>(
     );
 
     let (w_bot, w_mid, w_top) = peg_widths(p.pitch);
-    let mut result: Option<K::Shape> = None;
+    let mut result: Option<ShapeId> = None;
     for &outer_i in &outers {
         let holes: Vec<Vec<Seg>> = (0..traced.len())
             .filter(|&i| {
@@ -151,8 +153,7 @@ pub(super) fn build_baseplate_features<K: crate::kernel::FeatureKernel>(
         let profile: Profile = std::iter::once(outline[outer_i].clone())
             .chain(holes)
             .collect();
-        let mut island =
-            K::prism(&profile, 0.0, PEG_HEIGHT).staged(Stage::Extrude, "a baseplate island")?;
+        let mut island = program.prism(profile, 0.0, PEG_HEIGHT, "a baseplate island");
 
         for &cell in &cells {
             let centre = Vec2::new(
@@ -174,31 +175,25 @@ pub(super) fn build_baseplate_features<K: crate::kernel::FeatureKernel>(
             let bottom = vec![peg_profile(cell, p.pitch, w_bot, PEG_R_BOTTOM)];
             let middle = vec![peg_profile(cell, p.pitch, w_mid, PEG_R_MID)];
             let top = vec![peg_profile(cell, p.pitch, w_top, OUTER_R)];
-            let socket = K::loft(&[
-                (bottom, 0.0),
-                (middle.clone(), PEG_Z1),
-                (middle, PEG_Z2),
-                (top, PEG_HEIGHT),
-            ])
-            .staged(Stage::Loft, "a baseplate socket")?;
-            island = K::boolean(&island, &socket, Boolean::Cut)
-                .staged(Stage::Boolean, "a baseplate socket")?;
+            let socket = program.loft(
+                vec![
+                    (bottom, 0.0),
+                    (middle.clone(), PEG_Z1),
+                    (middle, PEG_Z2),
+                    (top, PEG_HEIGHT),
+                ],
+                "a baseplate socket",
+            );
+            island = program.boolean(island, socket, Boolean::Cut, "a baseplate socket");
         }
         result = Some(match result {
-            Some(body) => K::boolean(&body, &island, Boolean::Fuse)
-                .staged(Stage::Boolean, "two baseplate islands")?,
+            Some(body) => program.boolean(body, island, Boolean::Fuse, "two baseplate islands"),
             None => island,
         });
     }
     let result = result.ok_or_else(|| {
         ModelError::refused(Stage::Profile, "a baseplate has no outer material island")
     })?;
-    if !K::is_valid(&result).staged(Stage::Validation, "the finished baseplate")? {
-        return Err(ModelError::new(
-            Stage::Validation,
-            "the finished baseplate",
-            format!("{} built an invalid body", K::NAME),
-        ));
-    }
+    program.require_valid(result, "the finished baseplate");
     Ok(result)
 }

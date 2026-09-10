@@ -553,7 +553,9 @@ extern "C" int gf_occt_bounds(const GfOcctShape* shape, double* bounds) {
   return guarded([&]() {
     if (!shape || !bounds) throw std::invalid_argument("invalid bounds arguments");
     Bnd_Box box;
-    BRepBndLib::Add(shape->value, box);
+    // Report the underlying geometry, not a box inflated by per-edge topology
+    // tolerances introduced by booleans and fillets.
+    BRepBndLib::AddOptimal(shape->value, box, false, false);
     if (box.IsVoid()) throw std::runtime_error("an empty shape has no bounds");
     box.Get(bounds[0], bounds[1], bounds[2], bounds[3], bounds[4], bounds[5]);
     return 1;

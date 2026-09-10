@@ -843,7 +843,7 @@ size = [20, 60]
     fn grouped(text: &str) -> Vec<Vec<String>> {
         let spec = input::parse(text).expect("the fixture is a valid run");
         let grid = drawer_grid(spec.drawer_width, spec.drawer_depth, MAX_GRID, GRID_PITCH);
-        let groups = choose_groups(&spec, grid, spec.built_floor_fillet())
+        let groups = choose_groups(&spec, grid, spec.floor_fillet())
             .expect("the fixture's objects each fit a bin");
         groups.plans.iter().map(|p| p.objects.clone()).collect()
     }
@@ -884,7 +884,7 @@ size = [20, 60]
         for text in [SMALL_FOUR, TWO_APART] {
             let spec = input::parse(text).expect("the fixture is a valid run");
             let grid = drawer_grid(spec.drawer_width, spec.drawer_depth, MAX_GRID, GRID_PITCH);
-            let floor_fillet = spec.built_floor_fillet();
+            let floor_fillet = spec.floor_fillet();
             let chosen = choose_groups(&spec, grid, floor_fillet).expect("the fixture fits");
 
             let mut singles: Vec<GroupPlan> = Vec::new();
@@ -919,7 +919,7 @@ size = [20, 60]
             &spec,
             &spec.objects.iter().collect::<Vec<&Object>>(),
             grid,
-            spec.built_floor_fillet(),
+            spec.floor_fillet(),
             PackEffort::Quick,
         )
         .expect("all four fit one bin");

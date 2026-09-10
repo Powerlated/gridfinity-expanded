@@ -126,13 +126,10 @@ pub struct Params {
     pub height_units: u32,
     pub wall_thickness: f64,
     pub cavity_corner_radius: f64,
-    /// The rolling-ball radius where a cavity wall meets its floor, in
-    /// millimetres, clamped to what the compartment's depth and corners admit.
-    ///
-    /// It is honoured in compartments that contain no [`InnerWall`]. A blend
-    /// cannot run out cleanly against an arbitrary wall junction, so a
-    /// compartment an inner wall crosses keeps a square floor and this radius
-    /// has no effect there.
+    /// The requested rolling-ball radius where every cavity wall, including an
+    /// inner wall, meets its floor, in millimetres. A backend either builds this
+    /// exact radius or returns a fillet error; the planner never substitutes a
+    /// smaller radius or silently leaves a requested edge sharp.
     #[cfg_attr(feature = "serde", serde(rename = "innerFilletRadius"))]
     pub floor_fillet: f64,
     pub magnet_holes: bool,
@@ -202,8 +199,11 @@ impl Params {
         if self.height_units == 0 {
             return Err(refuse("height_units must be at least one".into()));
         }
-        if self.wall_thickness < 0.0 || self.cavity_corner_radius < 0.0 || self.floor_fillet < 0.0 {
-            return Err(refuse("wall thickness and radii cannot be negative".into()));
+        if self.wall_thickness <= 0.0 {
+            return Err(refuse("wall thickness must be positive".into()));
+        }
+        if self.cavity_corner_radius < 0.0 || self.floor_fillet < 0.0 {
+            return Err(refuse("radii cannot be negative".into()));
         }
         if self.plate_margin_x < 0.0 || self.plate_margin_y < 0.0 {
             return Err(refuse("baseplate margins cannot be negative".into()));
@@ -243,12 +243,12 @@ impl Params {
                     )));
                 }
             }
-            if let Some(slope) = bin.slope {
-                if !slope.angle_deg.is_finite() || !(0.0..90.0).contains(&slope.angle_deg) {
-                    return Err(refuse(format!(
-                        "bin {bin_index} slope angle must be finite and in [0, 90) degrees"
-                    )));
-                }
+            if let Some(slope) = bin.slope
+                && (!slope.angle_deg.is_finite() || !(0.0..90.0).contains(&slope.angle_deg))
+            {
+                return Err(refuse(format!(
+                    "bin {bin_index} slope angle must be finite and in [0, 90) degrees"
+                )));
             }
             for pocket in &bin.pockets {
                 if ![pocket.x, pocket.y, pocket.width, pocket.depth]

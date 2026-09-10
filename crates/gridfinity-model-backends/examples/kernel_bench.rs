@@ -5,8 +5,7 @@
 //! `occt` feature is off, so the analytic figure is still printed.
 
 use gridfinity_model::Params;
-use gridfinity_model::kernel::FeatureKernel;
-use gridfinity_model_backends::{AnalyticFeatures, OcctFeatures};
+use gridfinity_model_backends::{AnalyticFeatures, FeatureKernel, OcctFeatures};
 use std::time::{Duration, Instant};
 
 fn report<K: FeatureKernel>(params: &Params, repetitions: u32) {
@@ -14,7 +13,7 @@ fn report<K: FeatureKernel>(params: &Params, repetitions: u32) {
     let mut volume = 0.0;
     for _ in 0..repetitions {
         let start = Instant::now();
-        match gridfinity_model::gridfinity::try_build_features::<K>(params) {
+        match gridfinity_model_backends::try_build::<K>(params) {
             Ok(shape) => {
                 total += start.elapsed();
                 volume = K::volume(&shape).unwrap_or(f64::NAN);

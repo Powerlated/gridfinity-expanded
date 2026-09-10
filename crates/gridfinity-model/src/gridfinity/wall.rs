@@ -22,7 +22,7 @@ pub(super) fn inner_wall_quad(w: &InnerWall, r: f64) -> Option<Vec<Seg>> {
     }
     let u = d / len;
     let n = Vec2::new(-u.y, u.x);
-    let hw = w.width.max(0.4) / 2.0;
+    let hw = w.width / 2.0;
     let (p0, p1, p2, p3) = (a - n * hw, b - n * hw, b + n * hw, a + n * hw);
     let sharp = vec![
         Seg::Line { a: p0, b: p1 },
@@ -30,7 +30,7 @@ pub(super) fn inner_wall_quad(w: &InnerWall, r: f64) -> Option<Vec<Seg>> {
         Seg::Line { a: p2, b: p3 },
         Seg::Line { a: p3, b: p0 },
     ];
-    let mut corners = vec![p0, p1, p2, p3];
+    let mut corners = [p0, p1, p2, p3];
     let sharp = if loop_area(&sharp) < 0.0 {
         corners.reverse();
         reverse_loop(&sharp)

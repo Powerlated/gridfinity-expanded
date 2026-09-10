@@ -1,6 +1,7 @@
 //! Open-top inserts for fitted compartments, built through kernel-neutral features.
 
-use crate::error::{ModelError, Stage, Staged};
+use crate::error::{ModelError, Stage};
+use crate::program::{Bounds, Program, ProgramBuilder};
 use gridfinity_sketch::round::MIN_ARC_R;
 use gridfinity_sketch::sketch::{Seg, Sketch, ccw_segs};
 
@@ -165,8 +166,8 @@ fn interior_profile(spec: &SubbinSpec) -> Vec<Seg> {
 /// centre and makes the wall a constant width; the clamp can only reduce it, and
 /// a smaller interior radius is a *thicker* corner, never a thinner one.
 ///
-/// The same shape of clamp `buildable_floor_fillet` applies to a bin: the caller
-/// states what it wants and the geometry states what it can carry.
+/// This derives an interior radius for the optimizer; a caller-provided
+/// `SubbinSpec` is never rewritten and is validated exactly as stated.
 pub fn buildable_interior_corner(want: f64, interior_width: f64, interior_depth: f64) -> f64 {
     assert!(
         interior_width > 0.0 && interior_depth > 0.0,
@@ -288,59 +289,52 @@ fn check_corners(spec: &SubbinSpec, thinnest: f64) -> Result<(), ModelError> {
     Ok(())
 }
 
-/// Builds the stated open-top insert through neutral loft, prism and cut features.
-/// The result occupies the specified box and contains one positive material shell.
-pub fn build_subbin_features<K: crate::kernel::FeatureKernel>(
-    spec: &SubbinSpec,
-) -> Result<K::Shape, ModelError> {
-    use crate::kernel::Boolean;
+/// Plans the stated open-top insert as a kernel-neutral construction program.
+pub fn plan(spec: &SubbinSpec) -> Result<Program, ModelError> {
+    use crate::program::Boolean;
     check(spec)?;
+    let mut program = ProgramBuilder::new();
     let outer = vec![outer_profile(spec, 0.0)];
     let body = if spec.chamfer > 0.0 {
-        K::loft(&[
-            (vec![outer_profile(spec, spec.chamfer)], spec.z),
-            (outer.clone(), spec.z + spec.chamfer),
-            (outer, spec.top()),
-        ])
+        program.loft(
+            vec![
+                (vec![outer_profile(spec, spec.chamfer)], spec.z),
+                (outer.clone(), spec.z + spec.chamfer),
+                (outer, spec.top()),
+            ],
+            "an insert body",
+        )
     } else {
-        K::prism(&outer, spec.z, spec.height())
-    }
-    .staged(Stage::Extrude, "an insert body")?;
-    let void = K::prism(
-        &vec![interior_profile(spec)],
+        program.prism(outer, spec.z, spec.height(), "an insert body")
+    };
+    let void = program.prism(
+        vec![interior_profile(spec)],
         spec.z + spec.floor,
         spec.interior_height,
-    )
-    .staged(Stage::Extrude, "an insert interior")?;
-    let body = K::boolean(&body, &void, Boolean::Cut)
-        .staged(Stage::Boolean, "an insert hollowed by its interior")?;
-    let invalid =
-        |detail: String| ModelError::new(Stage::Validation, "the finished insert", detail);
-    if !K::is_valid(&body).staged(Stage::Validation, "the finished insert")? {
-        return Err(invalid(format!("{} built an invalid body", K::NAME)));
-    }
-    let volumes = K::shell_volumes(&body).staged(Stage::Validation, "the finished insert")?;
-    if volumes.len() != 1 || volumes[0] <= 0.0 {
-        return Err(invalid(format!(
-            "an insert must contain exactly one positive material shell: {volumes:?}"
-        )));
-    }
-    let bounds = K::bounds(&body).staged(Stage::Validation, "the finished insert")?;
-    let expected_min = [spec.x, spec.y, spec.z];
-    let expected_max = [
-        spec.x + spec.outer_width,
-        spec.y + spec.outer_depth,
-        spec.top(),
-    ];
-    if !(0..3).all(|i| {
-        (bounds.min[i] - expected_min[i]).abs() < 1e-5
-            && (bounds.max[i] - expected_max[i]).abs() < 1e-5
-    }) {
-        return Err(invalid(format!(
-            "insert bounds {bounds:?} do not equal the specified box"
-        )));
-    }
-    Ok(body)
+        "an insert interior",
+    );
+    let body = program.boolean(
+        body,
+        void,
+        Boolean::Cut,
+        "an insert hollowed by its interior",
+    );
+    program.require_valid(body, "the finished insert");
+    program.require_positive_shells(body, 1, "the finished insert");
+    program.require_bounds(
+        body,
+        Bounds {
+            min: [spec.x, spec.y, spec.z],
+            max: [
+                spec.x + spec.outer_width,
+                spec.y + spec.outer_depth,
+                spec.top(),
+            ],
+        },
+        1e-5,
+        "the finished insert",
+    );
+    Ok(program.finish(vec![body]))
 }
 
 #[cfg(test)]

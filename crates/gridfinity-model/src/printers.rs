@@ -8,6 +8,7 @@ use crate::layout::{Axis, GridCell, GridFootprint, Piece, SplitLine, axis_lines,
 /// arrived at where the person who knows their machine can see it, rather than
 /// a silent 5 mm that refused a bin fitting the bed with 1.4 mm to spare.
 pub const BED_MARGIN: f64 = 0.0;
+const _: () = assert!(BED_MARGIN >= 0.0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrinterProfile {
@@ -105,10 +106,6 @@ impl PrinterProfile {
             "a {} x {} mm bed keeping {BED_MARGIN} mm clear on every side has no room left on it",
             self.bed_width,
             self.bed_depth
-        );
-        assert!(
-            BED_MARGIN >= 0.0,
-            "a bed cannot be larger than itself, so {BED_MARGIN} mm is not a margin"
         );
         (w, d)
     }

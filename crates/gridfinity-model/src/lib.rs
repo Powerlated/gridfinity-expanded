@@ -1,12 +1,9 @@
 //! Kernel-neutral planning of parametric Gridfinity bodies.
 //!
-//! This crate turns a [`Params`] into a *construction program* and nothing
-//! else. It depends on no geometry kernel -- `cargo tree -p gridfinity-model`
-//! shows only `gridfinity-sketch` and an optional `serde` -- and states every
-//! body in the five operations of [`kernel::FeatureKernel`]: profile, extrude,
-//! loft, boolean and fillet, plus four read-only queries. See that module for
-//! what each one means and for why a sloped floor is a boolean rather than a
-//! sixth operation.
+//! This crate turns a [`Params`] into an inspectable [`program::Program`] and
+//! nothing else. It depends on no geometry kernel. Programs contain profiles,
+//! extrudes, lofts, booleans, fillets and explicit postconditions; execution
+//! belongs to `gridfinity-model-backends`.
 //!
 //! To actually build something, pair it with a backend from
 //! `gridfinity-model-backends`, which implements the trait over the in-tree
@@ -16,8 +13,9 @@
 //! use gridfinity_model::Params;
 //! use gridfinity_model_backends::AnalyticFeatures;
 //!
-//! let shape = gridfinity_model::gridfinity::try_build_features::<AnalyticFeatures>(
-//!     &Params::rect(2, 1),
+//! let program = gridfinity_model::gridfinity::plan(&Params::rect(2, 1))?;
+//! let shape = gridfinity_model_backends::execute_program::<AnalyticFeatures>(
+//!     &program, &[],
 //! )?;
 //! ```
 //!
@@ -29,10 +27,9 @@
 
 pub mod error;
 pub mod gridfinity;
-pub mod kernel;
 pub mod layout;
 pub mod printers;
-#[path = "subbin_native.rs"]
+pub mod program;
 pub mod subbin;
 
 pub use error::{ModelError, Stage};

@@ -3,13 +3,13 @@
 //! A baseplate is stated in the same kernel-neutral vocabulary a bin is, so
 //! every case here runs once as `::analytic` and once as `::occt`.
 
-use gridfinity_model::gridfinity::{self, LogicalBin, Mode, PEG_HEIGHT, Params};
-use gridfinity_model::kernel::FeatureKernel;
+use gridfinity_model::gridfinity::{LogicalBin, Mode, PEG_HEIGHT, Params};
 use gridfinity_model::layout::GridCell;
+use gridfinity_model_backends::FeatureKernel;
 use gridfinity_model_backends::both_kernels;
 
 fn build<K: FeatureKernel>(p: &Params) -> Result<K::Shape, gridfinity_model::ModelError> {
-    gridfinity::try_build_features::<K>(p)
+    gridfinity_model_backends::try_build::<K>(p)
 }
 
 both_kernels! {

@@ -15,7 +15,7 @@
 
 use gridfinity_model::gridfinity::{
     BASE_TOTAL_HEIGHT, FLOOR_THICKNESS, GRID_PITCH, HALF_TOL, HEIGHT_PER_UNIT,
-    MIN_FASTENER_GRID_PITCH, MIN_GRID_PITCH, buildable_floor_fillet,
+    MIN_FASTENER_GRID_PITCH, MIN_GRID_PITCH,
 };
 use gridfinity_model::printers::{DEFAULT_PRINTER, PRINTER_PROFILES, PrinterProfile};
 use gridfinity_project::pack::{PackEffort, PackObject};
@@ -285,20 +285,10 @@ fn cavity_depth_of(height_units: u32) -> f64 {
     total_height_of(height_units) - BASE_TOTAL_HEIGHT - FLOOR_THICKNESS
 }
 
-/// The floor fillet the model will actually blend a bin of these settings with:
-/// the requested radius after the clamps its cavity's depth and corner impose.
-///
-/// Stated apart from `Spec` because `parse` needs it while it is still building
-/// the object list -- an object asking for a subbin is packed against the
-/// fillet the model will build, not the one the file asked for -- and two
-/// derivations of it would disagree the moment either moved.
-fn built_floor_fillet_of(fillet_radius: f64, height_units: u32) -> f64 {
-    buildable_floor_fillet(
-        fillet_radius,
-        cavity_depth_of(height_units),
-        fillet_radius.max(0.0),
-        false,
-    )
+/// The exact floor fillet requested for a bin. Packing and modeling must reserve
+/// the same radius.
+fn requested_floor_fillet(fillet_radius: f64, _height_units: u32) -> f64 {
+    fillet_radius
 }
 
 impl Spec {
@@ -312,18 +302,11 @@ impl Spec {
         cavity_depth_of(self.height_units)
     }
 
-    /// The floor fillet the model will actually blend this bin's compartments
-    /// with: the requested radius after the clamps the cavity's depth and corner
-    /// impose on it.
-    ///
-    /// A drawer bin is never sloped and takes `fillet_radius` as its corner
-    /// radius too, so this is `buildable_floor_fillet` asked exactly as
-    /// `plan_cavities` will ask it. It is the fitter's number as much as the
-    /// model's: the blend takes this much floor away from every compartment
-    /// wall, so it is what an object standing on that floor has to be held clear
-    /// of before its own clearance.
-    pub fn built_floor_fillet(&self) -> f64 {
-        built_floor_fillet_of(self.fillet_radius, self.height_units)
+    /// The exact requested floor-fillet radius. It is the fitter's number as
+    /// much as the model's: the blend takes this much floor away from every
+    /// compartment wall, so an object standing there must reserve it.
+    pub fn floor_fillet(&self) -> f64 {
+        requested_floor_fillet(self.fillet_radius, self.height_units)
     }
 
     /// The objects the packer is asked to place.
@@ -668,7 +651,7 @@ pub fn parse(text: &str) -> Result<Spec, String> {
             "settings.subbin_clearance is {subbin_clearance}, which is less than none"
         ));
     }
-    let floor_fillet = built_floor_fillet_of(fillet_radius, height_units);
+    let floor_fillet = requested_floor_fillet(fillet_radius, height_units);
 
     let mut objects: Vec<Object> = Vec::with_capacity(file.objects.len());
     for spec in &file.objects {
@@ -812,7 +795,7 @@ subbin = [\"4.5cm\", \"\", \"3cm\"]
         assert_eq!(object.footprint, vec![Rect::new(0.0, 0.0, 45.0, 124.0)]);
 
         let wall = spec.subbin_wall_thickness;
-        let deflate = spec.clearance + spec.built_floor_fillet() - spec.subbin_clearance;
+        let deflate = spec.clearance + spec.floor_fillet() - spec.subbin_clearance;
         let packed = parts_bounds(&object.pack.parts);
         let want = |interior: f64| interior + 2.0 * wall - 2.0 * deflate;
         assert!(

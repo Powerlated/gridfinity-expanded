@@ -1,12 +1,14 @@
 //! Kernel-neutral carving of finished bodies into printable pieces.
 
 use super::*;
-use crate::error::{ModelError, Stage, Staged};
+use crate::error::ModelError;
 use crate::layout::{GridCell, GridFootprint, compartments, partition_cells};
+use crate::program::{Program, ProgramBuilder, ShapeId};
 use gridfinity_sketch::math::Vec2;
 use gridfinity_sketch::rectregion::{RectF, trace_rects};
 
 /// One printable body and its partition metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BinPiece<S> {
     pub name: String,
     pub bin: usize,
@@ -17,15 +19,35 @@ pub struct BinPiece<S> {
     pub solid: S,
 }
 
+/// One program producing all printable pieces, paired with the metadata that
+/// identifies each output node.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PieceProgram {
+    pub program: Program,
+    pub pieces: Vec<BinPiece<ShapeId>>,
+}
+
 /// Intersects `whole` with the vertical prism over `piece_cells`, using
 /// the same reentrant-corner reach as legacy carving, and returns one positive
 /// material shell per connected island of the piece.
-pub fn carve_to_cells_features<K: crate::kernel::FeatureKernel>(
-    whole: &K::Shape,
+pub fn plan_carve_to_cells(
     pitch: f64,
     bin_cells: &[GridCell],
     piece_cells: &[GridCell],
-) -> Result<K::Shape, ModelError> {
+) -> Result<Program, ModelError> {
+    let mut program = ProgramBuilder::new();
+    let whole = program.input();
+    let piece = plan_carve_to_cells_in(&mut program, whole, pitch, bin_cells, piece_cells)?;
+    Ok(program.finish(vec![piece]))
+}
+
+fn plan_carve_to_cells_in(
+    program: &mut ProgramBuilder,
+    whole: ShapeId,
+    pitch: f64,
+    bin_cells: &[GridCell],
+    piece_cells: &[GridCell],
+) -> Result<ShapeId, ModelError> {
     let cell_rect = |c: &GridCell| RectF::new(c.x as f64 * pitch, c.y as f64 * pitch, pitch, pitch);
     let mut rects: Vec<RectF> = piece_cells.iter().map(cell_rect).collect();
     for c in piece_cells {
@@ -49,17 +71,18 @@ pub fn carve_to_cells_features<K: crate::kernel::FeatureKernel>(
             }
         }
     }
-    carve_with_rects::<K>(whole, &rects, piece_cells)
+    carve_with_rects(program, whole, &rects, piece_cells)
 }
 
-fn carve_baseplate_to_cells<K: crate::kernel::FeatureKernel>(
-    whole: &K::Shape,
+fn plan_carve_baseplate_to_cells(
+    program: &mut ProgramBuilder,
+    whole: ShapeId,
     p: &Params,
     bin_cells: &[GridCell],
     piece_cells: &[GridCell],
-) -> Result<K::Shape, ModelError> {
+) -> Result<ShapeId, ModelError> {
     let grid = GridFootprint::from_cells(bin_cells)
-        .expect("a native baseplate piece belongs to a nonempty plate");
+        .expect("a baseplate piece belongs to a nonempty plate");
     let mut rects = Vec::with_capacity(piece_cells.len());
     for c in piece_cells {
         let flange = plate_cell_rect(*c, grid, p.pitch, p.plate_margin_x, p.plate_margin_y);
@@ -87,15 +110,16 @@ fn carve_baseplate_to_cells<K: crate::kernel::FeatureKernel>(
         }
         rects.push(RectF::new(x, y, w, h));
     }
-    carve_with_rects::<K>(whole, &rects, piece_cells)
+    carve_with_rects(program, whole, &rects, piece_cells)
 }
 
-fn carve_with_rects<K: crate::kernel::FeatureKernel>(
-    whole: &K::Shape,
+fn carve_with_rects(
+    program: &mut ProgramBuilder,
+    whole: ShapeId,
     rects: &[RectF],
     piece_cells: &[GridCell],
-) -> Result<K::Shape, ModelError> {
-    use crate::kernel::Boolean;
+) -> Result<ShapeId, ModelError> {
+    use crate::program::Boolean;
     use gridfinity_sketch::rectregion::{LoopStyle, shape_loop};
     use gridfinity_sketch::sketch::loop_area;
 
@@ -110,43 +134,47 @@ fn carve_with_rects<K: crate::kernel::FeatureKernel>(
                     radius: &|_, _| 0.0,
                 },
             );
-            if lp.is_hole() && loop_area(&loop_) > 0.0 {
-                gridfinity_sketch::sketch::reverse_loop(&loop_)
-            } else if !lp.is_hole() && loop_area(&loop_) < 0.0 {
+            let area = loop_area(&loop_);
+            let wrong_winding = (lp.is_hole() && area > 0.0) || (!lp.is_hole() && area < 0.0);
+            if wrong_winding {
                 gridfinity_sketch::sketch::reverse_loop(&loop_)
             } else {
                 loop_
             }
         })
         .collect();
-    let bounds = K::bounds(whole).staged(Stage::Validation, "a body bounded before carving")?;
-    let z = bounds.min[2] - 1.0;
-    let tool = prisms_of_region::<K>(&loops, z, bounds.max[2] - bounds.min[2] + 2.0)?;
-    let piece = K::boolean(whole, &tool, Boolean::Common)
-        .staged(Stage::Boolean, "a printable piece carved from the body")?;
-    let shells = K::shell_volumes(&piece).staged(Stage::Validation, "a carved piece")?;
-    let islands = compartments(piece_cells, &Default::default()).len();
-    if shells.len() != islands || shells.iter().any(|volume| *volume <= 0.0) {
-        return Err(ModelError::new(
-            Stage::Validation,
-            "a carved piece",
-            format!(
-                "a {} piece of {} cell(s) in {islands} island(s) has shell volumes {shells:?}",
-                K::NAME,
-                piece_cells.len()
-            ),
-        ));
+    let profiles = profiles_of_region(&loops)?;
+    let mut tools = Vec::with_capacity(profiles.len());
+    for profile in profiles {
+        tools.push(program.extrude_through(profile, whole, "a piece-carving prism"));
     }
+    let mut tools = tools.into_iter();
+    let mut tool = tools.next().ok_or_else(|| {
+        ModelError::refused(
+            crate::Stage::Profile,
+            "a piece-carving region has no material island",
+        )
+    })?;
+    for island in tools {
+        tool = program.boolean(tool, island, Boolean::Fuse, "two piece-carving islands");
+    }
+    let piece = program.boolean(
+        whole,
+        tool,
+        Boolean::Common,
+        "a printable piece carved from the body",
+    );
+    let islands = compartments(piece_cells, &Default::default()).len();
+    program.require_positive_shells(piece, islands, "a carved piece");
     Ok(piece)
 }
 
 /// Every printable piece declared by `p`, built whole first and
 /// intersected with each partition's exact cell-region prism. No legacy solid
 /// is constructed or converted on this path.
-pub fn try_build_pieces_features<K: crate::kernel::FeatureKernel>(
-    p: &Params,
-) -> Result<Vec<BinPiece<K::Shape>>, ModelError> {
+pub fn plan_pieces(p: &Params) -> Result<PieceProgram, ModelError> {
     p.validate()?;
+    let mut program = ProgramBuilder::new();
     if p.mode == Mode::Baseplate {
         let cells = p.all_cells();
         let mut lines = Vec::new();
@@ -156,8 +184,8 @@ pub fn try_build_pieces_features<K: crate::kernel::FeatureKernel>(
             }
         }
         let parts = partition_cells(&cells, &lines);
-        let whole = build_baseplate_features::<K>(p)?;
-        return parts
+        let whole = plan_baseplate(&mut program, p)?;
+        let pieces: Vec<BinPiece<ShapeId>> = parts
             .iter()
             .enumerate()
             .map(|(i, part)| {
@@ -177,10 +205,21 @@ pub fn try_build_pieces_features<K: crate::kernel::FeatureKernel>(
                     piece_count: parts.len(),
                     col: part.col,
                     row: part.row,
-                    solid: carve_baseplate_to_cells::<K>(&whole, p, &cells, &part.cells)?,
+                    solid: plan_carve_baseplate_to_cells(
+                        &mut program,
+                        whole,
+                        p,
+                        &cells,
+                        &part.cells,
+                    )?,
                 })
             })
-            .collect();
+            .collect::<Result<_, ModelError>>()?;
+        let outputs = pieces.iter().map(|piece| piece.solid).collect();
+        return Ok(PieceProgram {
+            program: program.finish(outputs),
+            pieces,
+        });
     }
 
     let bins: Vec<(usize, &LogicalBin)> = p
@@ -197,7 +236,7 @@ pub fn try_build_pieces_features<K: crate::kernel::FeatureKernel>(
         } else {
             format!("gridfinity-bin-{}", ord + 1)
         };
-        let whole = build_closed_flat_bin::<K>(p, &bin.cells, &bin.pockets, bin.slope)?;
+        let whole = plan_bin_body(&mut program, p, &bin.cells, &bin.pockets, bin.slope)?;
         for (i, part) in parts.iter().enumerate() {
             out.push(BinPiece {
                 name: if parts.len() == 1 {
@@ -210,9 +249,19 @@ pub fn try_build_pieces_features<K: crate::kernel::FeatureKernel>(
                 piece_count: parts.len(),
                 col: part.col,
                 row: part.row,
-                solid: carve_to_cells_features::<K>(&whole, p.pitch, &bin.cells, &part.cells)?,
+                solid: plan_carve_to_cells_in(
+                    &mut program,
+                    whole,
+                    p.pitch,
+                    &bin.cells,
+                    &part.cells,
+                )?,
             });
         }
     }
-    Ok(out)
+    let outputs = out.iter().map(|piece| piece.solid).collect();
+    Ok(PieceProgram {
+        program: program.finish(outputs),
+        pieces: out,
+    })
 }

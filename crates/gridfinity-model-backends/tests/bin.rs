@@ -7,20 +7,20 @@
 //! holds them to that: each one runs once as `::analytic` and once as `::occt`.
 
 use gridfinity_model::gridfinity::{
-    self, BinPiece, BinSlope, InnerWall, LogicalBin, Mode, Params, Pocket, SlopeDir,
+    BinPiece, BinSlope, InnerWall, LogicalBin, Mode, Params, Pocket, SlopeDir,
 };
-use gridfinity_model::kernel::FeatureKernel;
 use gridfinity_model::layout::{Axis, GridCell, GridEdge, Orientation, SplitLine};
+use gridfinity_model_backends::FeatureKernel;
 use gridfinity_model_backends::both_kernels;
 
 fn build<K: FeatureKernel>(p: &Params) -> Result<K::Shape, gridfinity_model::ModelError> {
-    gridfinity::try_build_features::<K>(p)
+    gridfinity_model_backends::try_build::<K>(p)
 }
 
 fn pieces<K: FeatureKernel>(
     p: &Params,
 ) -> Result<Vec<BinPiece<K::Shape>>, gridfinity_model::ModelError> {
-    gridfinity::try_build_pieces_features::<K>(p)
+    gridfinity_model_backends::try_build_pieces::<K>(p)
 }
 
 fn volume<K: FeatureKernel>(shape: &K::Shape) -> f64 {
@@ -162,7 +162,7 @@ both_kernels! {
                 bins: vec![LogicalBin {
                     cells: flat.bins[0].cells.clone(),
                     slope: Some(BinSlope {
-                        angle_deg: 15.0,
+                        angle_deg: 10.0,
                         dir: SlopeDir::PlusX,
                     }),
                     ..Default::default()
@@ -186,6 +186,19 @@ both_kernels! {
                     .all(|(flat, sloped)| (flat - sloped).abs() < 1e-6),
                 "the ramp changes the cavity and not the outside: {flat_bounds:?} against {slope_bounds:?}"
             );
+        }
+
+        fn a_slope_taller_than_the_cavity_is_refused_instead_of_flattened<K>() {
+            let mut params = Params::rect(2, 1);
+            params.bins[0].slope = Some(BinSlope {
+                angle_deg: 15.0,
+                dir: SlopeDir::PlusX,
+            });
+            let error = build::<K>(&params)
+                .err()
+                .expect("15 degrees does not fit this cavity");
+            assert_eq!(error.stage, gridfinity_model::Stage::InvalidParams);
+            assert!(error.detail.contains("22.507"), "exact rise is reported: {error}");
         }
 
         fn bin_piece_prisms_conserve_the_whole_body<K>() {

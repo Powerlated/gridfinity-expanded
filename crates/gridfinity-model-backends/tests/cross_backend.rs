@@ -8,9 +8,9 @@
 
 #![cfg(feature = "occt")]
 
-use gridfinity_model::gridfinity::{self, InnerWall, LogicalBin, Params};
-use gridfinity_model::kernel::FeatureKernel;
+use gridfinity_model::gridfinity::{InnerWall, LogicalBin, Params};
 use gridfinity_model::layout::GridCell;
+use gridfinity_model_backends::FeatureKernel;
 use gridfinity_model_backends::{AnalyticFeatures, OcctFeatures};
 
 /// `fuzz_inner_walls`: a wall island in a cavity, which the analytic
@@ -36,7 +36,7 @@ fn inner_wall_island() -> Params {
 #[test]
 fn a_case_the_analytic_kernel_refuses_builds_soundly_through_occt() {
     let params = inner_wall_island();
-    let built = gridfinity::try_build_features::<OcctFeatures>(&params)
+    let built = gridfinity_model_backends::try_build::<OcctFeatures>(&params)
         .expect("OCCT builds the same feature program");
     assert!(
         OcctFeatures::is_valid(&built).expect("validity"),
@@ -58,7 +58,7 @@ fn a_case_the_analytic_kernel_refuses_builds_soundly_through_occt() {
 #[test]
 fn the_analytic_limitation_is_in_tessellation_not_construction() {
     let params = inner_wall_island();
-    let built = gridfinity::try_build_features::<AnalyticFeatures>(&params)
+    let built = gridfinity_model_backends::try_build::<AnalyticFeatures>(&params)
         .expect("the analytic kernel accepts every operation in the program");
     assert!(
         AnalyticFeatures::is_valid(&built).expect("validity"),

@@ -8,8 +8,7 @@
 //!
 //! ```
 //! use gridfinity_model::Params;
-//! use gridfinity_model::kernel::FeatureKernel;
-//! use gridfinity_model_backends::AnalyticFeatures;
+//! use gridfinity_model_backends::{AnalyticFeatures, FeatureKernel};
 //!
 //! let params = Params::rect(2, 1);
 //! let shape = gridfinity_model_backends::try_build_analytic(&params)?;
@@ -19,9 +18,277 @@
 
 pub mod agree;
 
-use gridfinity_model::ModelError;
-use gridfinity_model::kernel::{Boolean, Bounds, FeatureKernel, FilletEdge, Profile};
+use gridfinity_model::program::{
+    Boolean, Bounds, EdgeSelector, Operation, Profile, Program, ShapeId, Validation,
+};
+use gridfinity_model::{ModelError, Stage};
+use gridfinity_sketch::math::Vec2;
+use gridfinity_sketch::region2d::point_seg_distance;
 use gridfinity_sketch::sketch::Seg;
+
+const THROUGH_CLEARANCE: f64 = 1.0;
+
+/// The concrete operations needed to execute a `gridfinity-model` program.
+pub trait FeatureKernel {
+    type Shape;
+    const NAME: &'static str;
+
+    fn prism(profile: &Profile, z: f64, dz: f64) -> Result<Self::Shape, String>;
+    fn loft(sections: &[(Profile, f64)]) -> Result<Self::Shape, String>;
+    fn boolean(
+        object: &Self::Shape,
+        tool: &Self::Shape,
+        operation: Boolean,
+    ) -> Result<Self::Shape, String>;
+    fn cut_half_space(
+        shape: &Self::Shape,
+        origin: [f64; 3],
+        normal: [f64; 3],
+    ) -> Result<Self::Shape, String>;
+    fn edge_midpoints(shape: &Self::Shape) -> Result<Vec<[f64; 3]>, String>;
+    fn fillet(
+        shape: &Self::Shape,
+        edge_midpoints: &[[f64; 3]],
+        radius: f64,
+        tolerance: f64,
+    ) -> Result<Self::Shape, String>;
+    fn bounds(shape: &Self::Shape) -> Result<Bounds, String>;
+    fn volume(shape: &Self::Shape) -> Result<f64, String>;
+    fn shell_volumes(shape: &Self::Shape) -> Result<Vec<f64>, String>;
+    fn is_valid(shape: &Self::Shape) -> Result<bool, String>;
+}
+
+fn backend<T>(result: Result<T, String>, stage: Stage, what: &str) -> Result<T, ModelError> {
+    result.map_err(|detail| ModelError::new(stage, what, detail))
+}
+
+fn malformed(detail: impl Into<String>) -> ModelError {
+    ModelError::new(Stage::Validation, "the construction program", detail)
+}
+
+fn select_edges<K: FeatureKernel>(
+    shape: &K::Shape,
+    selector: &EdgeSelector,
+    tolerance: f64,
+    what: &str,
+) -> Result<Vec<[f64; 3]>, ModelError> {
+    let candidates = backend(K::edge_midpoints(shape), Stage::Fillet, what)?;
+    let selected: Vec<_> = match selector {
+        EdgeSelector::CavityFloor { boundary, plane } => {
+            let [nx, ny, nz] = plane.normal;
+            let length = (nx * nx + ny * ny + nz * nz).sqrt();
+            if !length.is_finite() || length <= f64::EPSILON {
+                return Err(malformed("a fillet selector has no floor-plane normal"));
+            }
+            candidates
+                .into_iter()
+                .filter(|point| {
+                    let distance = ((point[0] - plane.origin[0]) * nx
+                        + (point[1] - plane.origin[1]) * ny
+                        + (point[2] - plane.origin[2]) * nz)
+                        .abs()
+                        / length;
+                    let xy = Vec2::new(point[0], point[1]);
+                    distance <= tolerance
+                        && boundary
+                            .iter()
+                            .any(|segment| point_seg_distance(xy, segment) <= tolerance)
+                })
+                .collect()
+        }
+    };
+    if selected.is_empty() {
+        return Err(ModelError::new(
+            Stage::Fillet,
+            what,
+            "the semantic selector matched no edges",
+        ));
+    }
+    Ok(selected)
+}
+
+/// Executes an inspectable model program through `K` and returns its outputs.
+pub fn execute_program<K: FeatureKernel>(
+    program: &Program,
+    inputs: &[&K::Shape],
+) -> Result<Vec<K::Shape>, ModelError> {
+    enum Slot<'a, S> {
+        Borrowed(&'a S),
+        Owned(S),
+    }
+    impl<'a, S> Slot<'a, S> {
+        fn get(&self) -> &S {
+            match self {
+                Self::Borrowed(v) => v,
+                Self::Owned(v) => v,
+            }
+        }
+    }
+    fn shape_at<'a, S>(slots: &'a [Slot<'a, S>], id: ShapeId) -> Result<&'a S, ModelError> {
+        slots.get(id.0).map(Slot::get).ok_or_else(|| {
+            malformed(format!(
+                "operation {} refers to unavailable shape {}",
+                slots.len(),
+                id.0
+            ))
+        })
+    }
+
+    if inputs.len() != program.input_count {
+        return Err(malformed(format!(
+            "expected {} input shape(s), got {}",
+            program.input_count,
+            inputs.len()
+        )));
+    }
+    let mut slots: Vec<Slot<'_, K::Shape>> = Vec::with_capacity(program.operations.len());
+    for operation in &program.operations {
+        if let Operation::Input { index } = operation {
+            let input = inputs
+                .get(*index)
+                .ok_or_else(|| malformed(format!("input {index} is unavailable")))?;
+            slots.push(Slot::Borrowed(*input));
+            continue;
+        }
+        let made = match operation {
+            Operation::Input { .. } => unreachable!(),
+            Operation::Prism {
+                profile,
+                z,
+                dz,
+                what,
+            } => backend(K::prism(profile, *z, *dz), Stage::Extrude, what)?,
+            Operation::ExtrudeThrough {
+                profile,
+                target,
+                what,
+            } => {
+                let bounds = backend(
+                    K::bounds(shape_at(&slots, *target)?),
+                    Stage::Validation,
+                    what,
+                )?;
+                backend(
+                    K::prism(
+                        profile,
+                        bounds.min[2] - THROUGH_CLEARANCE,
+                        bounds.max[2] - bounds.min[2] + 2.0 * THROUGH_CLEARANCE,
+                    ),
+                    Stage::Extrude,
+                    what,
+                )?
+            }
+            Operation::Loft { sections, what } => backend(K::loft(sections), Stage::Loft, what)?,
+            Operation::Boolean {
+                object,
+                tool,
+                operation,
+                what,
+            } => backend(
+                K::boolean(
+                    shape_at(&slots, *object)?,
+                    shape_at(&slots, *tool)?,
+                    *operation,
+                ),
+                Stage::Boolean,
+                what,
+            )?,
+            Operation::CutHalfSpace {
+                shape: input,
+                origin,
+                normal,
+                what,
+            } => backend(
+                K::cut_half_space(shape_at(&slots, *input)?, *origin, *normal),
+                Stage::Boolean,
+                what,
+            )?,
+            Operation::Fillet {
+                shape: input,
+                selector,
+                radius,
+                tolerance,
+                what,
+            } => {
+                let shape = shape_at(&slots, *input)?;
+                let edges = select_edges::<K>(shape, selector, *tolerance, what)?;
+                backend(
+                    K::fillet(shape, &edges, *radius, *tolerance),
+                    Stage::Fillet,
+                    what,
+                )?
+            }
+        };
+        slots.push(Slot::Owned(made));
+    }
+
+    for validation in &program.validations {
+        match validation {
+            Validation::Valid { shape: id, what } => {
+                if !backend(K::is_valid(shape_at(&slots, *id)?), Stage::Validation, what)? {
+                    return Err(ModelError::new(
+                        Stage::Validation,
+                        what,
+                        format!("{} built an invalid body", K::NAME),
+                    ));
+                }
+            }
+            Validation::PositiveShells {
+                shape: id,
+                count,
+                what,
+            } => {
+                let volumes = backend(
+                    K::shell_volumes(shape_at(&slots, *id)?),
+                    Stage::Validation,
+                    what,
+                )?;
+                if volumes.len() != *count || volumes.iter().any(|volume| *volume <= 0.0) {
+                    return Err(ModelError::new(
+                        Stage::Validation,
+                        what,
+                        format!("expected {count} positive material shell(s), got {volumes:?}"),
+                    ));
+                }
+            }
+            Validation::Bounds {
+                shape: id,
+                expected,
+                tolerance,
+                what,
+            } => {
+                let actual = backend(K::bounds(shape_at(&slots, *id)?), Stage::Validation, what)?;
+                if !(0..3).all(|i| {
+                    (actual.min[i] - expected.min[i]).abs() < *tolerance
+                        && (actual.max[i] - expected.max[i]).abs() < *tolerance
+                }) {
+                    return Err(ModelError::new(
+                        Stage::Validation,
+                        what,
+                        format!("bounds {actual:?} do not equal {expected:?}"),
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut owned: Vec<Option<K::Shape>> = slots
+        .into_iter()
+        .map(|slot| match slot {
+            Slot::Owned(shape) => Some(shape),
+            Slot::Borrowed(_) => None,
+        })
+        .collect();
+    program
+        .outputs
+        .iter()
+        .map(|id| {
+            owned.get_mut(id.0).and_then(Option::take).ok_or_else(|| {
+                malformed(format!("output shape {} is unavailable or repeated", id.0))
+            })
+        })
+        .collect()
+}
 
 /// The in-tree analytic BREP kernel.
 pub enum AnalyticFeatures {}
@@ -76,16 +343,21 @@ impl FeatureKernel for AnalyticFeatures {
         shape.cut_half_space(origin, normal)
     }
 
+    fn edge_midpoints(shape: &Self::Shape) -> Result<Vec<[f64; 3]>, String> {
+        shape.edge_midpoints()
+    }
+
     fn fillet(
         shape: &Self::Shape,
-        edges: &[FilletEdge],
+        edge_midpoints: &[[f64; 3]],
+        radius: f64,
         tolerance: f64,
     ) -> Result<Self::Shape, String> {
-        let edges: Vec<_> = edges
+        let edges: Vec<_> = edge_midpoints
             .iter()
-            .map(|edge| gridfinity_brep::occt_api::FilletEdge {
-                midpoint: edge.midpoint,
-                radius: edge.radius,
+            .map(|midpoint| gridfinity_brep::occt_api::FilletEdge {
+                midpoint: *midpoint,
+                radius,
             })
             .collect();
         shape.fillet(&edges, tolerance)
@@ -160,16 +432,21 @@ impl FeatureKernel for OcctFeatures {
             .map_err(|error| error.to_string())
     }
 
+    fn edge_midpoints(shape: &Self::Shape) -> Result<Vec<[f64; 3]>, String> {
+        shape.edge_midpoints().map_err(|error| error.to_string())
+    }
+
     fn fillet(
         shape: &Self::Shape,
-        edges: &[FilletEdge],
+        edge_midpoints: &[[f64; 3]],
+        radius: f64,
         tolerance: f64,
     ) -> Result<Self::Shape, String> {
-        let edges: Vec<_> = edges
+        let edges: Vec<_> = edge_midpoints
             .iter()
-            .map(|edge| gridfinity_occt::FilletEdge {
-                midpoint: edge.midpoint,
-                radius: edge.radius,
+            .map(|midpoint| gridfinity_occt::FilletEdge {
+                midpoint: *midpoint,
+                radius,
             })
             .collect();
         shape
@@ -250,7 +527,7 @@ impl MeshKernel for OcctFeatures {
 /// ```ignore
 /// both_kernels! {
 ///     fn a_default_bin_is_one_material_shell<K>() {
-///         let bin = gridfinity::try_build_features::<K>(&Params::default()).unwrap();
+///         let bin = gridfinity_model_backends::try_build::<K>(&Params::default()).unwrap();
 ///         assert_eq!(K::shell_volumes(&bin).unwrap().len(), 1);
 ///     }
 /// }
@@ -325,44 +602,114 @@ fn occt_profile(profile: &Profile) -> gridfinity_occt::Profile {
 pub type OcctBinPiece = gridfinity_model::gridfinity::BinPiece<gridfinity_occt::Shape>;
 pub type AnalyticBinPiece = gridfinity_model::gridfinity::BinPiece<gridfinity_brep::Shape>;
 
+fn one<S>(mut shapes: Vec<S>) -> Result<S, ModelError> {
+    if shapes.len() != 1 {
+        return Err(malformed(format!(
+            "expected one program output, got {}",
+            shapes.len()
+        )));
+    }
+    Ok(shapes.remove(0))
+}
+
+/// Plans and executes a complete model through `K`.
+pub fn try_build<K: FeatureKernel>(
+    params: &gridfinity_model::Params,
+) -> Result<K::Shape, ModelError> {
+    one(execute_program::<K>(
+        &gridfinity_model::gridfinity::plan(params)?,
+        &[],
+    )?)
+}
+
+/// Plans and executes every printable piece through `K`.
+pub fn try_build_pieces<K: FeatureKernel>(
+    params: &gridfinity_model::Params,
+) -> Result<Vec<gridfinity_model::gridfinity::BinPiece<K::Shape>>, ModelError> {
+    let planned = gridfinity_model::gridfinity::plan_pieces(params)?;
+    let shapes = execute_program::<K>(&planned.program, &[])?;
+    if shapes.len() != planned.pieces.len() {
+        return Err(malformed(format!(
+            "piece program produced {} shape(s) for {} piece record(s)",
+            shapes.len(),
+            planned.pieces.len()
+        )));
+    }
+    Ok(planned
+        .pieces
+        .into_iter()
+        .zip(shapes)
+        .map(|(piece, solid)| gridfinity_model::gridfinity::BinPiece {
+            name: piece.name,
+            bin: piece.bin,
+            piece: piece.piece,
+            piece_count: piece.piece_count,
+            col: piece.col,
+            row: piece.row,
+            solid,
+        })
+        .collect())
+}
+
+/// Plans and executes one sub-bin insert through `K`.
+pub fn build_subbin<K: FeatureKernel>(
+    spec: &gridfinity_model::subbin::SubbinSpec,
+) -> Result<K::Shape, ModelError> {
+    one(execute_program::<K>(
+        &gridfinity_model::subbin::plan(spec)?,
+        &[],
+    )?)
+}
+
+/// Plans and executes a cell-region carve against an existing body.
+pub fn carve_to_cells<K: FeatureKernel>(
+    whole: &K::Shape,
+    pitch: f64,
+    bin_cells: &[gridfinity_model::layout::GridCell],
+    piece_cells: &[gridfinity_model::layout::GridCell],
+) -> Result<K::Shape, ModelError> {
+    let program = gridfinity_model::gridfinity::plan_carve_to_cells(pitch, bin_cells, piece_cells)?;
+    one(execute_program::<K>(&program, &[whole])?)
+}
+
 /// Builds the whole model through Open CASCADE.
 pub fn try_build_occt(
     params: &gridfinity_model::Params,
 ) -> Result<gridfinity_occt::Shape, ModelError> {
-    gridfinity_model::gridfinity::try_build_features::<OcctFeatures>(params)
+    try_build::<OcctFeatures>(params)
 }
 
 /// Builds the whole model through the analytic kernel.
 pub fn try_build_analytic(
     params: &gridfinity_model::Params,
 ) -> Result<gridfinity_brep::Shape, ModelError> {
-    gridfinity_model::gridfinity::try_build_features::<AnalyticFeatures>(params)
+    try_build::<AnalyticFeatures>(params)
 }
 
 /// Builds every printable piece through Open CASCADE.
 pub fn try_build_pieces_occt(
     params: &gridfinity_model::Params,
 ) -> Result<Vec<OcctBinPiece>, ModelError> {
-    gridfinity_model::gridfinity::try_build_pieces_features::<OcctFeatures>(params)
+    try_build_pieces::<OcctFeatures>(params)
 }
 
 /// Builds every printable piece through the analytic kernel.
 pub fn try_build_pieces_analytic(
     params: &gridfinity_model::Params,
 ) -> Result<Vec<AnalyticBinPiece>, ModelError> {
-    gridfinity_model::gridfinity::try_build_pieces_features::<AnalyticFeatures>(params)
+    try_build_pieces::<AnalyticFeatures>(params)
 }
 
 /// Builds one sub-bin insert through Open CASCADE.
 pub fn build_subbin_occt(
     spec: &gridfinity_model::subbin::SubbinSpec,
 ) -> Result<gridfinity_occt::Shape, ModelError> {
-    gridfinity_model::subbin::build_subbin_features::<OcctFeatures>(spec)
+    build_subbin::<OcctFeatures>(spec)
 }
 
 /// Builds one sub-bin insert through the analytic kernel.
 pub fn build_subbin_analytic(
     spec: &gridfinity_model::subbin::SubbinSpec,
 ) -> Result<gridfinity_brep::Shape, ModelError> {
-    gridfinity_model::subbin::build_subbin_features::<AnalyticFeatures>(spec)
+    build_subbin::<AnalyticFeatures>(spec)
 }

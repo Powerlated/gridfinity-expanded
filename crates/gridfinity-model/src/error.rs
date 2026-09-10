@@ -3,7 +3,7 @@
 //! Every public builder returns a [`ModelError`]: a [`Stage`] naming the step
 //! that refused, the `what` it was working on, and the `detail` -- either this
 //! crate's own explanation or the backend's verbatim text. The stages are the
-//! construction vocabulary of [`crate::kernel::FeatureKernel`] plus the three
+//! construction vocabulary of [`crate::program::Operation`] plus the three
 //! ways a build can be refused before any geometry is asked for, so a caller
 //! can tell "you asked for an impossible bin" from "the kernel could not build
 //! the bin you asked for" without reading the message.
@@ -100,16 +100,5 @@ impl std::error::Error for ModelError {}
 impl From<ModelError> for String {
     fn from(error: ModelError) -> String {
         error.to_string()
-    }
-}
-
-/// Adds the stage and subject to a backend's own error text.
-pub(crate) trait Staged<T> {
-    fn staged(self, stage: Stage, what: &str) -> Result<T, ModelError>;
-}
-
-impl<T> Staged<T> for Result<T, String> {
-    fn staged(self, stage: Stage, what: &str) -> Result<T, ModelError> {
-        self.map_err(|detail| ModelError::new(stage, what, detail))
     }
 }

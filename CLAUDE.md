@@ -23,7 +23,7 @@ checked it.
 ```rust
 both_kernels! {
     fn a_default_bin_is_one_material_shell<K>() {
-        let bin = gridfinity::try_build_features::<K>(&Params::default()).unwrap();
+        let bin = gridfinity_model_backends::try_build::<K>(&Params::default()).unwrap();
         assert_eq!(K::shell_volumes(&bin).unwrap().len(), 1);
     }
 }
@@ -31,7 +31,9 @@ both_kernels! {
 
 ### And the two must build the *same* body
 
-`both_kernels!` runs the same assertions against each backend separately. That
+`gridfinity-model` first emits a kernel-neutral `Program`; the backend crate
+executes that same program through either kernel. `both_kernels!` runs the same
+assertions against each backend separately. That
 cannot catch the two of them building **different** bodies that each satisfy
 those assertions — a wall in the wrong place, a recess the wrong depth. So a
 fixture that exercises new geometry also belongs in
@@ -58,6 +60,14 @@ body carries rather than by how big it is. Read those doc comments before
 touching a number — and prefer making a kernel measure better over widening a
 tolerance.
 
+The program records the geometry the caller requested, not a kernel-compatible
+approximation. The model does not clamp wall thicknesses, flatten slopes,
+reduce fillet radii, or omit blends around inner walls. Fillet edges are named
+with semantic selectors and each backend resolves them against its own
+topology. `ExtrudeThrough` similarly leaves bounds and clearance to backend
+lowering. An impossible request is rejected explicitly; a kernel that cannot
+execute a valid request returns its own operation error.
+
 ### Do not make it go green
 
 A kernel that is linked and disagrees **must fail out loud**. When a test fails
@@ -78,7 +88,8 @@ hides it. Fix the kernel, or leave the test failing and say so.
    `feature = "occt"`, because the stub `Shape` refuses every operation and the
    test would be reporting that refusal rather than anything about the model.
    This is a build configuration, never a test outcome.
-2. **The claim cannot be stated neutrally.** `FeatureKernel` exposes no face,
+2. **The claim cannot be stated neutrally.** The backend crate's
+   `FeatureKernel` exposes no face,
    surface or topology query, so a test that reads `gridfinity_brep::topo::Solid`
    internals is analytic by construction — see `tests/kernel_on_a_bin.rs` and the
    two shape tests at the bottom of `tests/subbin.rs`. Say so in a doc comment on
@@ -88,11 +99,15 @@ hides it. Fix the kernel, or leave the test failing and say so.
    cases the analytic kernel refuses and OCCT builds, which is what separates a
    defect in `gridfinity-brep` from a defect in the construction program.
 
-### Known analytic gaps
+### Known backend gaps
 
-Both traced to `gridfinity-brep`, both currently failing on `::analytic`:
+These are execution failures, not permission to rewrite the model program:
 
 - `boolean Cut/Common: interfering arguments require face splitting` — every
-  baseplate socket, peg fastener recess and sloped floor, and one piece carve.
+  baseplate socket, peg fastener recess and sloped floor, and one piece carve
+  in `gridfinity-brep`.
 - `triangulation of a 3-loop face is not a tiling` — a wall island inside a
-  cavity (also recorded in `cross_backend.rs`).
+  cavity in `gridfinity-brep` (also recorded in `cross_backend.rs`).
+- Post-fuse cavity-floor blends expose additional kernel limits: the analytic
+  kernel can reject even the default bin after its pegs are fused, while OCCT
+  currently rejects the exact requested blend on divided and sloped floors.

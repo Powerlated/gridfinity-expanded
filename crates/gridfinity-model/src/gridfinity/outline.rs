@@ -91,10 +91,7 @@ pub(super) fn boundary_steps(cells: &[GridCell]) -> Vec<Vec<Step>> {
     starts.sort_unstable();
     let mut loops = Vec::new();
     for &start in &starts {
-        loop {
-            let Some(&first) = adj[&start].iter().find(|s| !used.contains(&(s.from, s.to))) else {
-                break;
-            };
+        while let Some(&first) = adj[&start].iter().find(|s| !used.contains(&(s.from, s.to))) {
             used.insert((first.from, first.to));
             let mut steps = vec![first];
             let mut cur = first;

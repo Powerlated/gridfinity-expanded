@@ -1,8 +1,8 @@
 //! Analytic feature instrumentation for integration tests; counts real fillet requests and completions.
 
-use gridfinity_model::gridfinity::{self, Params};
-use gridfinity_model::kernel::{Boolean, Bounds, FeatureKernel, FilletEdge, Profile};
-use gridfinity_model_backends::AnalyticFeatures as A;
+use gridfinity_model::gridfinity::Params;
+use gridfinity_model::program::{Boolean, Bounds, Profile};
+use gridfinity_model_backends::{AnalyticFeatures as A, FeatureKernel};
 use std::cell::Cell;
 
 #[derive(Clone, Copy, Default)]
@@ -45,17 +45,21 @@ impl FeatureKernel for Observed {
     ) -> Result<Self::Shape, String> {
         A::cut_half_space(shape, origin, normal)
     }
+    fn edge_midpoints(shape: &Self::Shape) -> Result<Vec<[f64; 3]>, String> {
+        A::edge_midpoints(shape)
+    }
     /// Counts requested edges before invoking the real fillet and completed edges only on success.
     fn fillet(
         shape: &Self::Shape,
-        edges: &[FilletEdge],
+        edge_midpoints: &[[f64; 3]],
+        radius: f64,
         tolerance: f64,
     ) -> Result<Self::Shape, String> {
         let mut counts = BLENDS.get();
-        counts.requested += edges.len();
+        counts.requested += edge_midpoints.len();
         BLENDS.set(counts);
-        let result = A::fillet(shape, edges, tolerance)?;
-        counts.made += edges.len();
+        let result = A::fillet(shape, edge_midpoints, radius, tolerance)?;
+        counts.made += edge_midpoints.len();
         BLENDS.set(counts);
         Ok(result)
     }
@@ -79,7 +83,7 @@ impl FeatureKernel for Observed {
 /// Returns a completed analytic body and its measured fillet counts; failed features remain errors.
 pub fn build(params: &Params) -> Result<(gridfinity_brep::Shape, Blends), String> {
     BLENDS.set(Blends::default());
-    let shape = gridfinity::try_build_features::<Observed>(params)?;
+    let shape = gridfinity_model_backends::try_build::<Observed>(params)?;
     Ok((shape, BLENDS.get()))
 }
 
@@ -95,14 +99,7 @@ fn fillet_counts_follow_actual_kernel_results() {
     })
     .expect("sharp bin builds");
     assert_eq!((absent.requested, absent.made), (0, 0));
-    let refused = Observed::fillet(
-        &sharp,
-        &[FilletEdge {
-            midpoint: [1e6, 1e6, 1e6],
-            radius: 1.0,
-        }],
-        1e-7,
-    );
+    let refused = Observed::fillet(&sharp, &[[1e6, 1e6, 1e6]], 1.0, 1e-7);
     assert!(refused.is_err(), "an absent edge cannot be filleted");
     let counts = BLENDS.get();
     assert_eq!((counts.requested, counts.made), (1, 0));

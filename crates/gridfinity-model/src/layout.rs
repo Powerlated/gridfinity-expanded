@@ -187,7 +187,7 @@ pub fn internal_edges(cells: &[GridCell]) -> Vec<GridEdge> {
 }
 
 pub fn sort_edges(edges: &mut [GridEdge]) {
-    edges.sort_by(|a, b| (a.orientation, a.x, a.y).cmp(&(b.orientation, b.x, b.y)));
+    edges.sort_by_key(|a| (a.orientation, a.x, a.y));
 }
 
 /// The compartments a piece's dividers cut its cells into: the connected
@@ -465,7 +465,7 @@ pub fn partition_cells(cells: &[GridCell], split_lines: &[SplitLine]) -> Vec<Pie
         .into_iter()
         .filter(|(_, cs)| cs.iter().any(|c| s.contains(c)))
         .map(|((col, row), mut cs)| {
-            cs.sort_by(|a, b| (a.x, a.y).cmp(&(b.x, b.y)));
+            cs.sort_by_key(|a| (a.x, a.y));
             Piece {
                 col,
                 row,
@@ -473,7 +473,7 @@ pub fn partition_cells(cells: &[GridCell], split_lines: &[SplitLine]) -> Vec<Pie
             }
         })
         .collect();
-    out.sort_by(|a, b| (a.row, a.col).cmp(&(b.row, b.col)));
+    out.sort_by_key(|a| (a.row, a.col));
     out
 }
 

@@ -43,9 +43,9 @@ use editor::Editor;
 use explode::Explosion;
 use glam::Vec3;
 use gridfinity_model::gridfinity::{self, LogicalBin, Mode, Params};
-use gridfinity_model::kernel::FeatureKernel;
 use gridfinity_model::layout::{GridCell, SplitLine, partition_cells};
 use gridfinity_model::printers::{DEFAULT_PRINTER, PrinterProfile};
+use gridfinity_model_backends::FeatureKernel;
 use gridfinity_model_backends::{AnalyticFeatures, MeshKernel, OcctFeatures, both_kernels};
 use gridfinity_sketch::math::Vec3 as KernelVec3;
 use std::sync::{Arc, Mutex};
@@ -115,7 +115,7 @@ fn shaded<K: MeshKernel>(shape: &K::Shape, rgb: u32, bad: bool) -> Result<Vec<f3
 /// `gridfinity-occt` has a `box_solid` primitive and `gridfinity-brep` has not,
 /// so an object box is built the way every other body is: a profile through
 /// [`FeatureKernel::prism`], which both kernels answer.
-fn box_profile(dx: f64, dy: f64) -> gridfinity_model::kernel::Profile {
+fn box_profile(dx: f64, dy: f64) -> gridfinity_model::program::Profile {
     use gridfinity_sketch::math::Vec2;
     let corners = [
         Vec2::new(0.0, 0.0),
@@ -341,8 +341,7 @@ fn subbin_vertices<K: MeshKernel>(
     let mut errors = Vec::new();
     for insert in subbins {
         let built = catch(|| {
-            gridfinity_model::subbin::build_subbin_features::<K>(&insert.spec)
-                .map_err(|e| e.to_string())
+            gridfinity_model_backends::build_subbin::<K>(&insert.spec).map_err(|e| e.to_string())
         })
         .and_then(|shape| shaded::<K>(&shape, SUBBIN_AMBER, false));
         match built {
@@ -532,13 +531,13 @@ pub(crate) fn catch<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, Strin
 
 /// The whole body's volume, for the config report.
 fn body_volume<K: FeatureKernel>(p: &Params) -> Result<f64, String> {
-    catch(|| gridfinity::try_build_features::<K>(p).map_err(|e| e.to_string()))
+    catch(|| gridfinity_model_backends::try_build::<K>(p).map_err(|e| e.to_string()))
         .and_then(|shape| K::volume(&shape))
 }
 
 /// The whole body as a binary STL, with its triangle count.
 fn body_stl<K: MeshKernel>(p: &Params) -> Result<(Vec<u8>, usize), String> {
-    catch(|| gridfinity::try_build_features::<K>(p).map_err(|e| e.to_string()))
+    catch(|| gridfinity_model_backends::try_build::<K>(p).map_err(|e| e.to_string()))
         .and_then(|shape| K::stl_binary(&shape, EXPORT_DEFLECTION))
 }
 
@@ -547,8 +546,9 @@ fn body_stl<K: MeshKernel>(p: &Params) -> Result<(Vec<u8>, usize), String> {
 /// All of them are meshed before any is returned, so a piece the kernel refuses
 /// leaves the caller with nothing to write rather than half a set of parts.
 fn piece_stls<K: MeshKernel>(p: &Params) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let pieces =
-        catch(|| gridfinity::try_build_pieces_features::<K>(p).map_err(|error| error.to_string()))?;
+    let pieces = catch(|| {
+        gridfinity_model_backends::try_build_pieces::<K>(p).map_err(|error| error.to_string())
+    })?;
     pieces
         .iter()
         .map(|piece| {
@@ -574,7 +574,7 @@ fn piece_stls<K: MeshKernel>(p: &Params) -> Result<Vec<(String, Vec<u8>)>, Strin
 /// `K` is whichever kernel the header is set to; the model states the body
 /// without naming one, so both answers reach here the same way.
 fn build_scene<K: MeshKernel>(p: &Params, gaps: bool) -> (Vec<f32>, Vec<BinError>) {
-    let pieces = match gridfinity::try_build_pieces_features::<K>(p) {
+    let pieces = match gridfinity_model_backends::try_build_pieces::<K>(p) {
         Ok(pieces) => pieces,
         Err(error) => {
             return (
