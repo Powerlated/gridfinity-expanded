@@ -15,7 +15,7 @@ const OCCLUSION_RADIUS_FRACTION: f32 = 0.055;
 const OCCLUSION_RADIUS_RANGE: (f32, f32) = (0.5, 9.0);
 const OCCLUSION_DEPTH_TOLERANCE_FRACTION: f32 = 0.02;
 
-const FXAA_SAMPLE_LIMIT: u32 = 1;
+const FXAA_SAMPLE_LIMIT: u32 = 4;
 
 #[derive(Clone, Copy, PartialEq)]
 struct ShadowKey {
@@ -25,10 +25,9 @@ struct ShadowKey {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-struct ResolvedKey {
-    accumulation: AccumulationKey,
-    samples: u32,
-    target: u64,
+enum Presentation {
+    Scene,
+    Resolved,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -53,6 +52,20 @@ fn halton(index: u32, base: u32) -> f32 {
 
 fn jitter_offset(sample: u32) -> (f32, f32) {
     (halton(sample + 1, 2) - 0.5, halton(sample + 1, 3) - 0.5)
+}
+
+// Shift the pupil parallel to the sensor. A compensating clip-space shift
+// cancels parallax exactly at clip.w == focus, not in front of or behind it.
+fn lens_sample(projection: Mat4, focus: f32, sample: u32, count: u32) -> (Mat4, Vec3) {
+    let right = projection.row(0).truncate().normalize();
+    let up = projection.row(1).truncate().normalize();
+    let radius = (focus * 0.0055).min(scene::PUPIL_RADIUS_MM);
+    let r = radius * ((sample as f32 + 0.5) / count as f32).sqrt();
+    let (sin, cos) = (sample as f32 * 2.399_963_1).sin_cos();
+    let offset = (right * cos + up * sin) * r;
+    let shift = (projection * offset.extend(0.0)).truncate().truncate() / focus;
+    let view = Mat4::from_translation(shift.extend(0.0)) * projection * Mat4::from_translation(-offset);
+    (view, offset)
 }
 
 #[derive(Clone, Copy)]
@@ -89,11 +102,11 @@ struct Frame {
     has_shadow: bool,
     has_occlusion: bool,
     has_reflection: bool,
+    trace: bool,
     floor_presence: f32,
     near_far: (f32, f32),
-    focus_distance: f32,
-    aperture: f32,
     layer_lines: f32,
+    sample: u32,
     scene_ldr: f32,
 }
 
@@ -115,6 +128,9 @@ pub struct Renderer {
     pipelines: Pipelines,
     arenas: Arenas,
     vertices: Option<wgpu::Buffer>,
+    contours: Option<wgpu::TextureView>,
+    rays: Option<crate::rays::Mesh>,
+    focus_distance: f32,
     vertex_count: u32,
     lines: Option<wgpu::Buffer>,
     line_count: u32,
@@ -128,6 +144,7 @@ pub struct Renderer {
     reflection_ping: Target,
     reflection_pong: Target,
     shadow: Target,
+    underside: Target,
     scene: Target,
     bloom_source: Target,
     bloom_ping: Target,
@@ -137,29 +154,31 @@ pub struct Renderer {
     accumulated: u32,
     accumulation_key: Option<AccumulationKey>,
     shadow_key: Option<ShadowKey>,
-    resolved_key: Option<ResolvedKey>,
     generation: u64,
     quality: Quality,
     hdr: bool,
     presented: Option<Viewport>,
-    presented_is_resolved: bool,
+    presentation: Presentation,
     render_scale: f32,
     rendered: Option<(i32, i32)>,
 }
 
 impl Renderer {
-    pub fn new(device: &wgpu::Device, adapter: &wgpu::Adapter) -> Result<Renderer, String> {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, adapter: &wgpu::Adapter) -> Result<Renderer, String> {
         let hdr = supports_float_colour(adapter);
         let colour_format =
             if hdr { wgpu::TextureFormat::Rgba16Float } else { wgpu::TextureFormat::Rgba8Unorm };
         Ok(Renderer {
-            pipelines: Pipelines::new(device, colour_format),
+            pipelines: Pipelines::new(device, queue, colour_format),
             arenas: Arenas {
                 scene: Arena::new(device, "scene-uniforms", size_of::<SceneUniform>()),
                 post: Arena::new(device, "post-uniforms", size_of::<PostUniform>()),
                 line: Arena::new(device, "line-uniforms", size_of::<LineUniform>()),
             },
             vertices: None,
+            contours: None,
+            rays: None,
+            focus_distance: 0.0,
             vertex_count: 0,
             lines: None,
             line_count: 0,
@@ -173,6 +192,7 @@ impl Renderer {
             reflection_ping: Target::new(Attachments::Colour(colour_format)),
             reflection_pong: Target::new(Attachments::Colour(colour_format)),
             shadow: Target::new(Attachments::ShadowDepth),
+            underside: Target::new(Attachments::ShadowDepth),
             scene: Target::new(Attachments::ColourDepth(colour_format)),
             bloom_source: Target::new(Attachments::Colour(colour_format)),
             bloom_ping: Target::new(Attachments::Colour(colour_format)),
@@ -182,12 +202,11 @@ impl Renderer {
             accumulated: 0,
             accumulation_key: None,
             shadow_key: None,
-            resolved_key: None,
             generation: 0,
             quality: Quality::default(),
             hdr,
             presented: None,
-            presented_is_resolved: false,
+            presentation: Presentation::Scene,
             render_scale: 1.0,
             rendered: None,
         })
@@ -195,6 +214,8 @@ impl Renderer {
 
     pub fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, verts: &[f32]) {
         self.vertices = write_vertices(device, queue, self.vertices.take(), verts, "mesh");
+        self.contours = crate::contours::upload(device, queue, verts);
+        self.rays = crate::rays::upload(device, queue, verts);
         self.vertex_count = (verts.len() / VERTEX_STRIDE) as u32;
         self.bounds = bounds_of(verts);
         self.generation = self.generation.wrapping_add(1);
@@ -219,8 +240,9 @@ impl Renderer {
     }
 
     pub fn is_accumulating(&self) -> bool {
-        self.accumulated < self.quality.accumulation_samples()
-            && (self.quality.antialias() || self.quality.bloom())
+        let (_, _, width, height) = self.accumulation_key.map_or((0, 0, 0, 0), |key| key.viewport);
+        (self.quality.antialias() || self.quality.bloom())
+            && self.accumulated < self.quality.accumulation_samples(width, height)
     }
 
     pub fn is_high_dynamic_range(&self) -> bool {
@@ -267,35 +289,50 @@ impl Renderer {
 
         let level = self.quality;
         let bounds = self.bounds.filter(|_| self.vertex_count > 0);
-        let scene_viewport = self.scene_viewport(viewport);
+        let output = self.scene_viewport(viewport);
         let steady = cam.view_proj(viewport.aspect());
         let posts = level.antialias() || level.bloom();
         let key = AccumulationKey {
             view_proj: steady.to_cols_array().map(f32::to_bits),
-            viewport: (viewport.x, viewport.y, scene_viewport.width, scene_viewport.height),
+            viewport: (viewport.x, viewport.y, output.width, output.height),
             quality: level.index(),
             generation: self.generation,
         };
-        if self.accumulation_key != Some(key) {
+        let changed = self.accumulation_key != Some(key);
+        let samples = level.accumulation_samples(output.width, output.height);
+        if changed {
             self.accumulation_key = Some(key);
             self.accumulated = 0;
+        } else if posts && self.accumulated >= samples {
+            self.presented = Some(viewport);
+            return encoder.finish();
         }
-        let converged = posts && self.accumulated >= level.accumulation_samples();
-        let view_proj = if posts && !converged {
-            let (ox, oy) = jitter_offset(self.accumulated);
-            Mat4::from_translation(Vec3::new(
-                2.0 * ox / scene_viewport.width as f32,
-                2.0 * oy / scene_viewport.height as f32,
-                0.0,
-            )) * steady
-        } else {
-            steady
-        };
+        // Keep the first frame pixel-centred for navigation. Every subsequent
+        // sample refines all pixels together, including their screen-space history.
+        let sample = self.accumulated;
+        let mut eye = cam.eye();
+        let mut view_proj = steady;
+        if level.depth_of_field() && bounds.is_some() && sample > 0 {
+            if sample == 1 {
+                let direction = (cam.target - eye).normalize();
+                self.focus_distance = self.rays.as_ref()
+                    .and_then(|mesh| mesh.focus(eye, direction, cam.near_far()))
+                    .unwrap_or(cam.distance);
+            }
+            let (view, offset) = lens_sample(steady, self.focus_distance, sample - 1, samples - 1);
+            view_proj = view;
+            eye += offset;
+        }
+        if sample > 0 {
+            let (ox, oy) = jitter_offset(sample - 1);
+            let shift = Vec3::new(2.0 * ox / output.width as f32, -2.0 * oy / output.height as f32, 0.0);
+            view_proj = Mat4::from_translation(shift) * view_proj;
+        }
 
         let mut frame = Frame {
             level,
             view_proj,
-            eye: cam.eye(),
+            eye,
             time,
             bounds,
             shadow_view_proj: bounds.map(|(min, max)| scene::shadow_view_proj(min, max)),
@@ -305,41 +342,35 @@ impl Renderer {
             has_shadow: false,
             has_occlusion: false,
             has_reflection: false,
+            trace: false,
             floor_presence: if bounds.is_some() {
                 scene::floor_presence(cam.pitch)
             } else {
                 0.0
             },
             near_far: cam.near_far(),
-            focus_distance: bounds
-                .map(|(min, max)| (cam.eye() - (min + max) * 0.5).length())
-                .unwrap_or(1.0),
-            aperture: if level.depth_of_field() && bounds.is_some() {
-                scene::DOF_APERTURE
-            } else {
-                0.0
-            },
-            layer_lines: if level.layer_lines() { 1.0 } else { 0.0 },
+            layer_lines: f32::from(level.layer_lines()),
+            sample,
             scene_ldr: if posts && self.hdr { 0.0 } else { 1.0 },
         };
 
-        let (width, height) = (scene_viewport.width, scene_viewport.height);
-        let offscreen = scene_viewport;
+        let (width, height) = (output.width, output.height);
 
-        if bounds.is_some() && !converged {
+        if bounds.is_some() {
             if level.shadow() {
                 frame.has_shadow =
                     self.draw_shadow_map(device, queue, &mut encoder, level, frame.shadow_view_proj);
             }
-            if level.reflection() && frame.floor_presence > 0.0 {
+            frame.trace = level == Quality::High && self.rays.is_some() && frame.has_shadow && sample > 0;
+            if !frame.trace && level.reflection() && frame.floor_presence > 0.0 {
                 frame.has_reflection =
-                    self.draw_reflection(device, queue, &mut encoder, &frame, offscreen);
+                    self.draw_reflection(device, queue, &mut encoder, &frame, output);
             }
             if level.ambient_occlusion() {
                 let (view_proj, eye) = (frame.view_proj, frame.eye);
-                let bounce = self.accumulated > 0;
+                let bounce = sample > 0;
                 frame.has_occlusion = self.draw_occlusion(
-                    device, queue, &mut encoder, &frame, offscreen, &view_proj, eye, OcclusionView::Scene { bounce },
+                    device, queue, &mut encoder, &frame, output, &view_proj, eye, OcclusionView::Scene { bounce },
                 );
             }
         }
@@ -351,12 +382,10 @@ impl Renderer {
         }
 
         if !posts {
-            if !converged {
-                self.draw_scene(device, queue, &mut encoder, &frame, offscreen);
-            }
+            self.draw_scene(device, queue, &mut encoder, &frame, output);
             self.presented = Some(viewport);
             self.rendered = Some((width, height));
-            self.presented_is_resolved = false;
+            self.presentation = Presentation::Scene;
             return encoder.finish();
         }
 
@@ -368,29 +397,14 @@ impl Renderer {
             return encoder.finish();
         }
 
-        if self.accumulated < level.accumulation_samples() {
-            self.draw_scene(device, queue, &mut encoder, &frame, offscreen);
-            self.accumulate(device, queue, &mut encoder, width, height);
-            self.accumulated += 1;
-        }
-
-        let resolved_key = ResolvedKey {
-            accumulation: key,
-            samples: self.accumulated,
-            target: self.resolved.generation(),
-        };
-        if self.resolved_key != Some(resolved_key) {
-            let bloom = if self.hdr && level.bloom() {
-                self.draw_bloom(device, queue, &mut encoder, level, width, height)
-            } else {
-                false
-            };
-            self.resolve(device, queue, &mut encoder, &frame, width, height, bloom);
-            self.resolved_key = Some(resolved_key);
-        }
+        self.draw_scene(device, queue, &mut encoder, &frame, output);
+        self.accumulate(device, queue, &mut encoder, width, height, sample);
+        let bloom = self.hdr && level.bloom() && self.draw_bloom(device, queue, &mut encoder, level, width, height);
+        self.resolve(device, queue, &mut encoder, width, height, bloom);
         self.presented = Some(viewport);
         self.rendered = Some((width, height));
-        self.presented_is_resolved = true;
+        self.presentation = Presentation::Resolved;
+        self.accumulated += 1;
         encoder.finish()
     }
 
@@ -407,14 +421,13 @@ impl Renderer {
             rendered_width > 0 && rendered_height > 0,
             "the scene was rendered into a {rendered_width} x {rendered_height} target, which has no pixels to blit"
         );
-        let source = if self.presented_is_resolved {
-            self.resolved.colour_view()
-        } else {
-            self.scene.colour_view()
+        let source = match self.presentation {
+            Presentation::Resolved => self.resolved.colour_view(),
+            Presentation::Scene => self.scene.colour_view(),
         };
         let Some(source) = source else { return };
 
-        let antialias = self.presented_is_resolved
+        let antialias = self.presentation == Presentation::Resolved && self.accumulated > 0
             && self.quality.antialias()
             && self.accumulated <= FXAA_SAMPLE_LIMIT;
         let mut post = PostUniform {
@@ -473,7 +486,7 @@ impl Renderer {
         };
         if frame.has_shadow {
             uniform.shadow = [
-                1.0,
+                1.0 + frame.sample as f32,
                 1.0 / frame.level.shadow_resolution().max(1) as f32,
                 frame.shadow_world_texel,
                 frame.level.shadow_taps() as f32,
@@ -496,7 +509,7 @@ impl Renderer {
     ) -> bool {
         let Some(view_proj) = view_proj else { return false };
         let size = level.shadow_resolution();
-        if !self.shadow.ensure(device, size, size) {
+        if !self.shadow.ensure(device, size, size) || !self.underside.ensure(device, size / 2, size / 2) {
             return false;
         }
         let key = ShadowKey {
@@ -508,33 +521,40 @@ impl Renderer {
             return true;
         }
         let Some(depth) = self.shadow.depth_view() else { return false };
+        let Some(bottom) = self.underside.depth_view() else { return false };
+        let Some((min, max)) = self.bounds else { return false };
         let Some(vertices) = self.vertices.as_ref() else { return false };
 
-        let uniform = SceneUniform { view_proj: mat(&view_proj), ..Default::default() };
-        let offset = self.arenas.scene.push(queue, &uniform);
-        let bind_group =
-            scene_bind_group(device, &self.pipelines, &self.arenas.scene, offset, None, None);
-
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("shadow"),
-            color_attachments: &[],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: depth,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Store,
+        // Looking up from below, texture XY follows world XY and depth is
+        // clearance above the table in scene diameters, independent of orbit.
+        let underside = Mat4::from_scale(Vec3::new(1.0, -1.0, 0.5) / scene::scene_radius(min, max))
+            * Mat4::from_translation(-scene::floor_centre(min, max));
+        for (label, view, projection) in [("shadow", depth, view_proj), ("underside", bottom, underside)] {
+            let uniform = SceneUniform { view_proj: mat(&projection), ..Default::default() };
+            let offset = self.arenas.scene.push(queue, &uniform);
+            let bind_group = scene_bind_group(
+                device, &self.pipelines, &self.arenas.scene, offset, SceneTextures::default(),
+            );
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(label),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
                 }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&self.pipelines.shadow);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.set_vertex_buffer(0, vertices.slice(..));
-        pass.draw(0..self.vertex_count, 0..1);
-        drop(pass);
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.pipelines.shadow);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_vertex_buffer(0, vertices.slice(..));
+            pass.draw(0..self.vertex_count, 0..1);
+        }
         self.shadow_key = Some(key);
         true
     }
@@ -579,8 +599,7 @@ impl Renderer {
             &self.pipelines,
             &self.arenas.scene,
             prepass_offset,
-            None,
-            None,
+            SceneTextures::default(),
         );
         {
             let Some(colour) = prepass.colour_view() else { return false };
@@ -631,7 +650,7 @@ impl Renderer {
         };
         uniform.params[0] = radius;
         uniform.flags[0] = frame.level.occlusion_samples() as f32;
-        uniform.flags[1] = self.accumulated as f32;
+        uniform.flags[1] = frame.sample as f32;
         uniform.flags[2] = if bounce { 1.0 } else { 0.0 };
         let offset = self.arenas.post.push(queue, &uniform);
         {
@@ -743,8 +762,7 @@ impl Renderer {
                 &self.pipelines,
                 &self.arenas.scene,
                 offset,
-                shadow,
-                screen,
+                SceneTextures { shadow, screen, ..Default::default() },
             );
             let Some(colour) = self.reflection.colour_view() else { return false };
             let Some(depth) = self.reflection.depth_view() else { return false };
@@ -909,12 +927,15 @@ impl Renderer {
         let backdrop_offset = self.arenas.scene.push(queue, &backdrop);
 
         let mut floor = backdrop;
+        floor.toggles[0] = f32::from(frame.trace);
         floor.toggles[1] = frame.floor_presence;
         floor.toggles[2] = if frame.has_reflection { 1.0 } else { 0.0 };
         let floor_offset = self.arenas.scene.push(queue, &floor);
 
         let mut mesh = backdrop;
         mesh.toggles[0] = if frame.has_occlusion { 1.0 } else { 0.0 };
+        mesh.toggles[1] = f32::from(frame.level == Quality::High && self.contours.is_some());
+        mesh.toggles[2] = f32::from(frame.level == Quality::High) + f32::from(frame.trace);
         let mesh_offset = self.arenas.scene.push(queue, &mesh);
 
         let line = LineUniform {
@@ -938,24 +959,33 @@ impl Renderer {
             &self.pipelines,
             &self.arenas.scene,
             backdrop_offset,
-            shadow,
-            None,
+            SceneTextures::default(),
         );
         let floor_bind = scene_bind_group(
             device,
             &self.pipelines,
             &self.arenas.scene,
             floor_offset,
-            shadow,
-            reflection,
+            SceneTextures {
+                shadow,
+                screen: reflection,
+                depth: if frame.has_shadow { self.underside.depth_view() } else { None },
+                rays: self.rays.as_ref().map(|mesh| &mesh.view),
+                ..Default::default()
+            },
         );
         let mesh_bind = scene_bind_group(
             device,
             &self.pipelines,
             &self.arenas.scene,
             mesh_offset,
-            shadow,
-            occlusion,
+            SceneTextures {
+                shadow,
+                screen: occlusion,
+                contours: self.contours.as_ref(),
+                rays: self.rays.as_ref().map(|mesh| &mesh.view),
+                ..Default::default()
+            },
         );
         let near_bind = line_bind_group(device, &self.pipelines, &self.arenas.line, near_offset);
         let far_bind = line_bind_group(device, &self.pipelines, &self.arenas.line, far_offset);
@@ -986,9 +1016,15 @@ impl Renderer {
             multiview_mask: None,
         });
 
-        pass.set_pipeline(&self.pipelines.backdrop);
-        pass.set_bind_group(0, &backdrop_bind, &[]);
-        pass.draw(0..3, 0..1);
+        // Draw opaque surfaces front to back; the floor and backdrop shade
+        // only uncovered pixels. Diagnostic edges still see the final depth.
+        if let Some(vertices) = self.vertices.as_ref() {
+            let biased = self.line_count > 0;
+            pass.set_pipeline(if biased { &self.pipelines.mesh_biased } else { &self.pipelines.mesh });
+            pass.set_bind_group(0, &mesh_bind, &[]);
+            pass.set_vertex_buffer(0, vertices.slice(..));
+            pass.draw(0..self.vertex_count, 0..1);
+        }
 
         if frame.bounds.is_some() {
             pass.set_pipeline(&self.pipelines.floor);
@@ -996,19 +1032,9 @@ impl Renderer {
             pass.draw(0..4, 0..1);
         }
 
-        let Some(vertices) = self.vertices.as_ref() else { return };
-        if self.vertex_count == 0 {
-            return;
-        }
-        let biased = self.line_count > 0;
-        pass.set_pipeline(if biased {
-            &self.pipelines.mesh_biased
-        } else {
-            &self.pipelines.mesh
-        });
-        pass.set_bind_group(0, &mesh_bind, &[]);
-        pass.set_vertex_buffer(0, vertices.slice(..));
-        pass.draw(0..self.vertex_count, 0..1);
+        pass.set_pipeline(&self.pipelines.backdrop);
+        pass.set_bind_group(0, &backdrop_bind, &[]);
+        pass.draw(0..3, 0..1);
 
         if let Some(lines) = self.lines.as_ref() {
             if self.line_count > 0 {
@@ -1030,8 +1056,9 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
         width: i32,
         height: i32,
+        sample: u32,
     ) {
-        let weight = 1.0 / (self.accumulated + 1) as f32;
+        let weight = 1.0 / (sample + 1) as f32;
         let uniform =
             PostUniform { target_size: [width as f32, height as f32], ..Default::default() };
         let offset = self.arenas.post.push(queue, &uniform);
@@ -1059,31 +1086,25 @@ impl Renderer {
         pass.draw(0..3, 0..1);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn resolve(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        frame: &Frame,
         width: i32,
         height: i32,
         bloom: bool,
     ) {
         let mut uniform = PostUniform {
             target_size: [width as f32, height as f32],
-            near_far: [frame.near_far.0, frame.near_far.1],
             ..Default::default()
         };
-        uniform.params[2] = frame.focus_distance;
-        uniform.params[3] = frame.aperture;
         uniform.flags[2] = if bloom { 1.0 } else { 0.0 };
         uniform.flags[3] = if self.hdr { 1.0 } else { 0.0 };
         let offset = self.arenas.post.push(queue, &uniform);
 
         let Some(source) = self.accumulation.colour_view() else { return };
         let bloom_view = if bloom { self.bloom_pong.colour_view() } else { None };
-        let depth = self.scene.depth_view();
         let bind_group = post_bind_group(
             device,
             &self.pipelines,
@@ -1092,7 +1113,7 @@ impl Renderer {
             Some(source),
             bloom_view,
             None,
-            depth,
+            None,
         );
         let Some(target) = self.resolved.colour_view() else { return };
         let mut pass = colour_pass(encoder, "resolve", target, None);
@@ -1112,6 +1133,7 @@ impl Renderer {
             &mut self.reflection_ping,
             &mut self.reflection_pong,
             &mut self.shadow,
+            &mut self.underside,
             &mut self.scene,
             &mut self.bloom_source,
             &mut self.bloom_ping,
@@ -1122,11 +1144,14 @@ impl Renderer {
             target.release();
         }
         self.vertices = None;
+        self.contours = None;
+        self.rays = None;
         self.lines = None;
         self.vertex_count = 0;
         self.line_count = 0;
         self.presented = None;
         self.rendered = None;
+        self.accumulation_key = None;
     }
 }
 
@@ -1160,14 +1185,23 @@ fn colour_pass<'a>(
     })
 }
 
+#[derive(Default)]
+struct SceneTextures<'a> {
+    shadow: Option<&'a wgpu::TextureView>,
+    screen: Option<&'a wgpu::TextureView>,
+    contours: Option<&'a wgpu::TextureView>,
+    depth: Option<&'a wgpu::TextureView>,
+    rays: Option<&'a wgpu::TextureView>,
+}
+
 fn scene_bind_group(
     device: &wgpu::Device,
     pipelines: &Pipelines,
     arena: &Arena,
     offset: u64,
-    shadow: Option<&wgpu::TextureView>,
-    screen: Option<&wgpu::TextureView>,
+    textures: SceneTextures<'_>,
 ) -> wgpu::BindGroup {
+    let SceneTextures { shadow, screen, contours, depth, rays } = textures;
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("scene"),
         layout: &pipelines.scene_layout,
@@ -1195,6 +1229,30 @@ fn scene_bind_group(
             wgpu::BindGroupEntry {
                 binding: 4,
                 resource: wgpu::BindingResource::Sampler(&pipelines.linear_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(contours.unwrap_or(&pipelines.dummy_contours)),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(depth.unwrap_or(&pipelines.dummy_depth)),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::TextureView(rays.unwrap_or(&pipelines.dummy_contours)),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: wgpu::BindingResource::TextureView(&pipelines.studio),
+            },
+            wgpu::BindGroupEntry {
+                binding: 9,
+                resource: wgpu::BindingResource::TextureView(&pipelines.table),
+            },
+            wgpu::BindGroupEntry {
+                binding: 10,
+                resource: wgpu::BindingResource::Sampler(&pipelines.photo_sampler),
             },
         ],
     })
@@ -1294,4 +1352,23 @@ fn write_vertices(
     };
     queue.write_buffer(&buffer, 0, bytes);
     Some(buffer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aperture_keeps_the_focal_plane_fixed_and_reverses_parallax_across_it() {
+        let camera = Camera::default();
+        let pinhole = camera.view_proj(1.6);
+        let (lens, _) = lens_sample(pinhole, 80.0, 7, 24);
+        let ray = (camera.target - camera.eye()).normalize();
+        let shift = |depth: f32| {
+            let p = camera.eye() + ray * depth + Vec3::Z.cross(ray) * 5.0;
+            (lens.project_point3(p) - pinhole.project_point3(p)).truncate()
+        };
+        assert!(shift(80.0).length() < 1e-5);
+        assert!(shift(40.0).dot(shift(160.0)) < 0.0);
+    }
 }

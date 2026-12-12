@@ -4,6 +4,16 @@ A Rust/egui parametric CAD application for designing connected Gridfinity bins a
 
 The editor supports multiple explicitly selected bins, perimeter openings, full-height internal walls, editable printer-aware cuts, magnet recesses, and M3 recesses. Geometry and interface run in one process on the desktop, and in one WebAssembly instance in the browser. OCCT is being introduced behind the `occt` feature while the legacy analytic kernel remains available during migration.
 
+The default **High** viewport shades 0.20 mm wall layers and 0.42 mm top-surface beads without adding triangles. Perimeters follow the edges of horizontal rims, holes and floors; diagonal skin fills the space between them. Zoom in to see welds and small extrusion variations, or zoom out to see a satin sheen. Studio shadows stay tight at contact and soften with distance. High keeps the full display resolution during navigation and refines lighting and edges across the whole image when the camera stops. Low keeps a smooth preview. These are material cues, not sliced toolpaths, and do not change exported geometry.
+
+The preview places the print on a photographed wood tabletop under light from an HDR studio panorama. Orbit the print to see the studio reflected in the plastic. Up close, fine surface grain breaks up the highlights and the raised tops of adjacent beads hide part of the weld at shallow viewing angles. On ramps and fillets, High also resolves each layer’s horizontal tread and vertical riser. The outer silhouette is still the CAD mesh.
+
+Center the feature you want in focus. High focuses on the first visible surface under the center of the viewport, or the orbit target if the center misses the print. As the image settles, the camera samples a finite aperture so nearby rims can soften while the detail behind them stays sharp.
+
+Medium and High use the clearance under each part to shade the table, so a raised edge casts a softer contact shadow than a foot resting on the surface. Thin, backlit walls also let through a little of the filament color. This is a visual approximation, not a prediction of a particular filament’s opacity.
+
+When the camera stops, High traces glossy reflections, diffuse color bounce and fill-light shadows against the preview mesh, including faces hidden from the camera. Look for walls reflected in the floor of a bin and softer highlights beside dividers. Large windows take longer to settle because each group of pixels samples the full light source. During navigation, or if the mesh exceeds the device’s texture capacity, the viewport uses the studio approximation.
+
 ## Development
 
 One cargo workspace, rooted here; every command runs from the repository root.

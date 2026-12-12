@@ -2,28 +2,23 @@
 
 use glam::{Mat4, Vec3};
 
-pub const ENV_SKY: Vec3 = Vec3::new(0.44, 0.47, 0.54);
-pub const ENV_HORIZON: Vec3 = Vec3::new(0.16, 0.17, 0.20);
-pub const ENV_GROUND: Vec3 = Vec3::new(0.030, 0.030, 0.035);
-pub const ENV_SWEEP: Vec3 = Vec3::new(0.11, 0.11, 0.12);
-
-pub const KEY_COLOUR: Vec3 = Vec3::new(3.10, 3.04, 2.90);
-pub const FILL_COLOUR: Vec3 = Vec3::new(0.34, 0.37, 0.46);
+// Integrated radiance of the two octaboxes removed from the environment map.
+pub(super) const STUDIO_X: Vec3 = Vec3::new(0.8, -0.6, 0.0);
+pub const KEY_COLOUR: Vec3 = Vec3::new(3.17455, 3.22093, 3.37404);
+pub const FILL_COLOUR: Vec3 = Vec3::new(1.11691, 0.95116, 0.85395);
 
 pub const BACKDROP_CENTRE: Vec3 = Vec3::new(0.0320, 0.0332, 0.0405);
 pub const BACKDROP_EDGE: Vec3 = Vec3::new(0.0050, 0.0052, 0.0070);
 pub const BACKDROP_FOCUS: (f32, f32) = (0.5, 0.60);
 
-pub const MATERIAL_ROUGHNESS: f32 = 0.40;
+pub const MATERIAL_ROUGHNESS: f32 = 0.48;
 pub const MATERIAL_F0: f32 = 0.04;
 
-pub const FLOOR_ALBEDO: Vec3 = Vec3::new(0.0180, 0.0188, 0.0225);
-pub const FLOOR_ROUGHNESS: f32 = 0.34;
-pub const FLOOR_RADIUS_MULTIPLE: f32 = 7.0;
-pub const FLOOR_FADE_FRACTION: f32 = 0.35;
+pub const FLOOR_RADIUS_MULTIPLE: f32 = 24.0;
+pub const FLOOR_FADE_FRACTION: f32 = 0.60;
 
-pub const REFLECTION_STRENGTH: f32 = 0.70;
-pub const REFLECTION_GLOSS_RADIUS: f32 = 2.0;
+pub const REFLECTION_STRENGTH: f32 = 0.24;
+pub const REFLECTION_GLOSS_RADIUS: f32 = 3.5;
 
 pub const FLOOR_GRAZING_FADE_START: f32 = 0.0;
 pub const FLOOR_GRAZING_FADE_END: f32 = 0.13;
@@ -52,19 +47,25 @@ pub const LAYER_RELIEF: f32 = 0.035;
 pub const LAYER_FACING_FADE: f32 = 0.10;
 pub const LAYER_SELF_SHADOW: f32 = 0.55;
 pub const LAYER_SHADING_HARMONICS: f32 = 3.0;
+pub const TOP_ROAD_SPACING: f32 = 0.42;
+pub const TOP_ROAD_RELIEF: f32 = 0.016;
 
 pub const GI_BOUNCE_STRENGTH: f32 = 0.65;
 pub const GI_BOUNCE_HISTORY_CEILING: f32 = 64.0;
 
-pub const DOF_MAX_RADIUS: f32 = 14.0;
-pub const DOF_APERTURE: f32 = 5.5;
+// 29 mm lens at f/11, stopped down further for close inspection.
+pub(super) const PUPIL_RADIUS_MM: f32 = 29.0 / (2.0 * 11.0);
+
+fn studio_light(direction: Vec3) -> Vec3 {
+    (STUDIO_X * direction.x + Vec3::Z.cross(STUDIO_X) * direction.y + Vec3::Z * direction.z).normalize()
+}
 
 pub fn key_direction() -> Vec3 {
-    Vec3::new(-0.35, -0.55, 0.76).normalize()
+    studio_light(Vec3::new(0.808278, -0.429246, 0.403031))
 }
 
 pub fn fill_direction() -> Vec3 {
-    Vec3::new(0.62, 0.45, 0.20).normalize()
+    studio_light(Vec3::new(0.137794, 0.896631, 0.420793))
 }
 
 pub fn floor_height(min: Vec3) -> f32 {

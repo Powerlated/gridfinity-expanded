@@ -891,7 +891,7 @@ impl App {
             format: state.target_format,
         };
         let renderer = Arc::new(Mutex::new(
-            Renderer::new(&gpu.device, &state.adapter)
+            Renderer::new(&gpu.device, &gpu.queue, &state.adapter)
                 .expect("the wgpu backend must build the viewport pipelines"),
         ));
         let (params, object_boxes, subbins, plate, bin_names, bin_files, plate_files) =
@@ -1393,6 +1393,7 @@ impl App {
             ui.ctx().request_repaint();
         }
         ui.painter().add(viewport::callback(
+            ui.ctx().clone(),
             rect,
             self.gpu.clone(),
             renderer,

@@ -134,7 +134,8 @@ fn report(label: &str, mut times: Vec<f64>) {
     );
 }
 
-/// Renders a bin at each quality, measures orbit/convergence/idle, and saves the settled image.
+/// Renders a bin at each quality and saves the settled image. Set PROBE_STAGES
+/// to also inspect the navigation frame and the first few samples of refinement.
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let prefix = args
@@ -181,7 +182,7 @@ fn main() {
         false,
     );
     println!("triangles: {}", vertices.len() / 30);
-    let mut renderer = Renderer::new(&device, &adapter).expect("renderer initializes");
+    let mut renderer = Renderer::new(&device, &queue, &adapter).expect("renderer initializes");
     renderer.upload(&device, &queue, &vertices);
     let (min, max) = gridfinity_render::bounds_of(&vertices).expect("fixture has bounds");
     let mut camera = Camera::default();
@@ -220,9 +221,13 @@ fn main() {
             ));
         }
         report(&format!("{} orbit", quality.name()), orbit);
+        let stages = std::env::var_os("PROBE_STAGES").is_some();
+        if stages {
+            capture(&device, &queue, &output, &format!("{prefix}-{}-orbit.bmp", quality.name()));
+        }
         camera.reset_angles();
         let mut settle = Vec::new();
-        for _ in 0..quality.accumulation_samples() {
+        loop {
             settle.push(frame(
                 &mut renderer,
                 &device,
@@ -231,6 +236,13 @@ fn main() {
                 viewport,
                 &view,
             ));
+            if stages && settle.len() == 4 {
+                capture(&device, &queue, &output, &format!("{prefix}-{}-refining.bmp", quality.name()));
+            }
+            if !renderer.is_accumulating() {
+                break;
+            }
+            assert!(settle.len() <= quality.accumulation_samples(viewport.width, viewport.height) as usize, "static view did not converge");
         }
         report(&format!("{} settle", quality.name()), settle);
         capture(

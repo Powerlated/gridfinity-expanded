@@ -26,3 +26,15 @@ not installed. It is licensed under the SIL Open Font License 1.1, retained
 verbatim beside it in `crates/gridfinity-app/Inter-OFL.txt`; distributions must
 carry that notice with the font. Apple's SF Pro is not redistributed here: it is
 read from the machine it is installed on and is untracked by `.gitignore`.
+
+## Poly Haven studio and table
+
+The bundled maps in `crates/gridfinity-render/assets/` derive from two
+[CC0 assets](https://polyhaven.com/license):
+
+- [Studio Small 09](https://polyhaven.com/a/studio_small_09) by Sergej Majboroda.
+  The two main lights are separated from the studio panorama, which is filtered
+  for reflections at six roughness levels.
+- [Wood Table 001](https://polyhaven.com/a/wood_table_001) by Dimitrios Savva
+  and Rico Cilliers. The color and roughness maps are cropped to a 375 mm
+  repeat, blended across the edges and filtered at eleven resolutions.

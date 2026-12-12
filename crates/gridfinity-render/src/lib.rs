@@ -1,7 +1,9 @@
 pub mod arena;
 pub mod camera;
+mod contours;
 pub mod pipelines;
 pub mod quality;
+mod rays;
 pub mod renderer;
 pub mod scene;
 pub mod shaders;

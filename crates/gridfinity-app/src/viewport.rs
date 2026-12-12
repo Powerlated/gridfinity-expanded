@@ -50,6 +50,7 @@ pub struct Gpu {
 }
 
 struct ViewportCallback {
+    ctx: egui::Context,
     gpu: Gpu,
     renderer: Arc<Mutex<Renderer>>,
     rect: egui::Rect,
@@ -74,8 +75,14 @@ impl CallbackTrait for ViewportCallback {
             (self.rect.height() * scale).round() as i32,
         );
         let mut renderer = self.renderer.lock().unwrap();
-        renderer.set_render_scale(render_scale(scale));
-        vec![renderer.prepare(device, queue, &self.camera, viewport, self.time)]
+        // High keeps the full physical resolution even during navigation.
+        let scene_scale = if renderer.quality() == Quality::High { 1.0 } else { render_scale(scale) };
+        renderer.set_render_scale(scene_scale);
+        let commands = renderer.prepare(device, queue, &self.camera, viewport, self.time);
+        if renderer.is_accumulating() {
+            self.ctx.request_repaint();
+        }
+        vec![commands]
     }
 
     fn paint(
@@ -94,6 +101,7 @@ impl CallbackTrait for ViewportCallback {
 }
 
 pub fn callback(
+    ctx: egui::Context,
     rect: egui::Rect,
     gpu: Gpu,
     renderer: Arc<Mutex<Renderer>>,
@@ -103,6 +111,7 @@ pub fn callback(
     egui_wgpu::Callback::new_paint_callback(
         rect,
         ViewportCallback {
+            ctx,
             gpu,
             renderer,
             rect,

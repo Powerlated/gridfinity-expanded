@@ -4,6 +4,7 @@ use crate::uniforms::{LineUniform, PostUniform, SceneUniform};
 use crate::vertex::{LINE_STRIDE, VERTEX_STRIDE};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
+use wgpu::util::DeviceExt;
 
 pub const PREPASS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 pub const RESOLVED_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -126,6 +127,10 @@ pub struct Pipelines {
     pub shadow_sampler: wgpu::Sampler,
     pub dummy_colour: wgpu::TextureView,
     pub dummy_depth: wgpu::TextureView,
+    pub(super) dummy_contours: wgpu::TextureView,
+    pub(super) studio: wgpu::TextureView,
+    pub(super) table: wgpu::TextureView,
+    pub(super) photo_sampler: wgpu::Sampler,
 
     post_module: wgpu::ShaderModule,
     post_pipeline_layout: wgpu::PipelineLayout,
@@ -133,7 +138,21 @@ pub struct Pipelines {
 }
 
 impl Pipelines {
-    pub fn new(device: &wgpu::Device, colour: wgpu::TextureFormat) -> Pipelines {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, colour: wgpu::TextureFormat) -> Pipelines {
+        let photo = |label, width, height, mip_level_count, format, data: &[u8]| {
+            let descriptor = wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                mip_level_count,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            };
+            device.create_texture_with_data(queue, &descriptor, Default::default(), data)
+                .create_view(&Default::default())
+        };
         let scene_module = module(device, "scene", shaders::scene_module());
         let post_module = module(device, "post", shaders::post_module());
         let line_module = module(device, "line", shaders::line_module());
@@ -270,7 +289,7 @@ impl Pipelines {
                 buffers: &[mesh_buffer()],
             },
             fragment: None,
-            primitive: primitive(wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Front)),
+            primitive: primitive(wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back)),
             depth_stencil: Some(depth_state(true, wgpu::CompareFunction::Less, false)),
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
@@ -297,7 +316,7 @@ impl Pipelines {
                 })],
             }),
             primitive: primitive(wgpu::PrimitiveTopology::TriangleList, None),
-            depth_stencil: Some(depth_state(false, wgpu::CompareFunction::Always, false)),
+            depth_stencil: Some(depth_state(false, wgpu::CompareFunction::LessEqual, false)),
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
             cache: None,
@@ -354,6 +373,20 @@ impl Pipelines {
             ),
             dummy_colour: dummy(device, PREPASS_FORMAT),
             dummy_depth: dummy(device, DEPTH_FORMAT),
+            dummy_contours: dummy(device, wgpu::TextureFormat::Rgba32Uint),
+            studio: photo("studio radiance", 256, 128, 6, wgpu::TextureFormat::Rgba16Float,
+                include_bytes!("../assets/studio.rgba16f")),
+            table: photo("table colour and roughness", 1024, 1024, 11, wgpu::TextureFormat::Rgba8UnormSrgb,
+                include_bytes!("../assets/table.rgba8")),
+            photo_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("photographic mipmaps"),
+                address_mode_u: wgpu::AddressMode::Repeat,
+                address_mode_v: wgpu::AddressMode::Repeat,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                ..Default::default()
+            }),
             scene_layout,
             post_layout,
             line_layout,
@@ -469,6 +502,12 @@ fn scene_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
             sampler_entry(2, wgpu::SamplerBindingType::Comparison),
             texture_entry(3, FILTERABLE),
             sampler_entry(4, wgpu::SamplerBindingType::Filtering),
+            texture_entry(5, wgpu::TextureSampleType::Uint),
+            texture_entry(6, wgpu::TextureSampleType::Depth),
+            texture_entry(7, wgpu::TextureSampleType::Uint),
+            texture_entry(8, FILTERABLE),
+            texture_entry(9, FILTERABLE),
+            sampler_entry(10, wgpu::SamplerBindingType::Filtering),
         ],
     })
 }

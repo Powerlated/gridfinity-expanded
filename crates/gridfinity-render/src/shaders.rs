@@ -7,13 +7,7 @@ fn vec3_literal(v: glam::Vec3) -> String {
 fn constants() -> String {
     let mut out = String::new();
     out.push_str("const PI: f32 = 3.141592653589793;\n");
-    out.push_str(&format!("const ENV_SKY: vec3<f32> = {};\n", vec3_literal(scene::ENV_SKY)));
-    out.push_str(&format!(
-        "const ENV_HORIZON: vec3<f32> = {};\n",
-        vec3_literal(scene::ENV_HORIZON)
-    ));
-    out.push_str(&format!("const ENV_GROUND: vec3<f32> = {};\n", vec3_literal(scene::ENV_GROUND)));
-    out.push_str(&format!("const ENV_SWEEP: vec3<f32> = {};\n", vec3_literal(scene::ENV_SWEEP)));
+    out.push_str(&format!("const STUDIO_X: vec3<f32> = {};\n", vec3_literal(scene::STUDIO_X)));
     out.push_str(&format!("const KEY_COLOUR: vec3<f32> = {};\n", vec3_literal(scene::KEY_COLOUR)));
     out.push_str(&format!(
         "const FILL_COLOUR: vec3<f32> = {};\n",
@@ -32,11 +26,7 @@ fn constants() -> String {
         scene::BACKDROP_FOCUS.0,
         scene::BACKDROP_FOCUS.1
     ));
-    out.push_str(&format!(
-        "const FLOOR_ALBEDO: vec3<f32> = {};\n",
-        vec3_literal(scene::FLOOR_ALBEDO)
-    ));
-    out.push_str(&format!("const FLOOR_ROUGHNESS: f32 = {:.4};\n", scene::FLOOR_ROUGHNESS));
+    out.push_str(&format!("const FLOOR_RADIUS_MULTIPLE: f32 = {:.4};\n", scene::FLOOR_RADIUS_MULTIPLE));
     out.push_str(&format!(
         "const FLOOR_FADE_FRACTION: f32 = {:.4};\n",
         scene::FLOOR_FADE_FRACTION
@@ -75,15 +65,20 @@ fn constants() -> String {
         "const LAYER_SHADING_HARMONICS: f32 = {:.4};\n",
         scene::LAYER_SHADING_HARMONICS
     ));
+    out.push_str(&format!("const TOP_ROAD_SPACING: f32 = {:.4};\n", scene::TOP_ROAD_SPACING));
+    out.push_str(&format!("const TOP_ROAD_RELIEF: f32 = {:.4};\n", scene::TOP_ROAD_RELIEF));
     out.push_str(&format!("const GI_BOUNCE_STRENGTH: f32 = {:.4};\n", scene::GI_BOUNCE_STRENGTH));
     out.push_str(&format!(
         "const GI_BOUNCE_HISTORY_CEILING: f32 = {:.4};\n",
         scene::GI_BOUNCE_HISTORY_CEILING
     ));
-    out.push_str(&format!("const DOF_MAX_RADIUS: f32 = {:.4};\n", scene::DOF_MAX_RADIUS));
     out
 }
 
+// The nine RGB coefficients below are Studio Small 09 projected onto real
+// spherical harmonics, with the clamped cosine band factors 1, 2/3 and 1/4.
+// The two directly sampled lights are excluded from both this fit and the
+// specular mip chain, so a blocker removes their entire contribution.
 const COLOUR_PRELUDE: &str = r#"
 const HIGHLIGHT_WHITE_SHIFT: f32 = 8.0;
 
@@ -124,33 +119,28 @@ fn scene_rgb(linear_colour: vec3<f32>, ldr: f32) -> vec3<f32> {
     return select(linear_colour, present(linear_colour), ldr > 0.5);
 }
 
-fn env_irradiance(n: vec3<f32>) -> vec3<f32> {
-    let t = n.z * 0.5 + 0.5;
-    let low = mix(ENV_GROUND, ENV_HORIZON, smoothstep(0.0, 0.55, t));
-    return mix(low, ENV_SKY, smoothstep(0.45, 1.0, t));
+fn studio_frame(world: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(dot(world, STUDIO_X), dot(world.xy, vec2<f32>(-STUDIO_X.y, STUDIO_X.x)), world.z);
+}
+
+fn env_irradiance(world: vec3<f32>) -> vec3<f32> {
+    let n = studio_frame(world);
+    let e = vec3<f32>(0.166657, 0.142882, 0.138702)
+          - vec3<f32>(0.136773, 0.134593, 0.135322) * n.x
+          - vec3<f32>(0.072312, 0.072120, 0.071261) * n.y
+          + vec3<f32>(0.064708, 0.084046, 0.087624) * n.z
+          + vec3<f32>(0.041020, 0.038295, 0.034932) * (n.x * n.y)
+          - vec3<f32>(0.041039, 0.040716, 0.040115) * (n.y * n.z)
+          - vec3<f32>(0.082840, 0.081160, 0.080804) * (n.x * n.z)
+          + vec3<f32>(0.009785, 0.010814, 0.012772) * (n.x * n.x - n.y * n.y)
+          - vec3<f32>(0.022858, 0.022619, 0.022853) * (3.0 * n.z * n.z - 1.0);
+    return max(e, vec3<f32>(0.0));
 }
 "#;
 
+// The key uses elliptical GGX. The environment lookup preserves its lobe area
+// with a scalar roughness; unit-Fresnel energy is the DFG scale plus bias.
 const BRDF_PRELUDE: &str = r#"
-fn env_radiance(r: vec3<f32>, roughness: f32) -> vec3<f32> {
-    let base = env_irradiance(r);
-    let horizon = pow(1.0 - abs(r.z), 5.0);
-    return base + ENV_SWEEP * horizon * (1.0 - roughness);
-}
-
-fn distribution_ggx(nh: f32, a: f32) -> f32 {
-    let a2 = a * a;
-    let d = nh * nh * (a2 - 1.0) + 1.0;
-    return a2 / max(PI * d * d, 1e-7);
-}
-
-fn visibility_smith(nv: f32, nl: f32, a: f32) -> f32 {
-    let a2 = a * a;
-    let gv = nl * sqrt(nv * nv * (1.0 - a2) + a2);
-    let gl = nv * sqrt(nl * nl * (1.0 - a2) + a2);
-    return 0.5 / max(gv + gl, 1e-5);
-}
-
 fn fresnel_schlick(f0: vec3<f32>, u: f32) -> vec3<f32> {
     return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - u, 0.0, 1.0), 5.0);
 }
@@ -168,7 +158,7 @@ fn env_brdf(f0: vec3<f32>, dfg: vec2<f32>) -> vec3<f32> {
 }
 
 fn energy_compensation(f0: vec3<f32>, dfg: vec2<f32>) -> vec3<f32> {
-    return vec3<f32>(1.0) + f0 * (1.0 / max(dfg.y, 1e-4) - 1.0);
+    return vec3<f32>(1.0) + f0 * (1.0 / max(dfg.x + dfg.y, 1e-4) - 1.0);
 }
 
 fn specular_occlusion(nv: f32, ao: f32, roughness: f32) -> f32 {
@@ -190,6 +180,8 @@ fn direct_lobe(
     albedo: vec3<f32>,
     f0: vec3<f32>,
     roughness: f32,
+    across: vec3<f32>,
+    cross_roughness: f32,
 ) -> vec3<f32> {
     let nl = max(dot(n, l), 0.0);
     if (nl <= 0.0) {
@@ -198,8 +190,18 @@ fn direct_lobe(
     let h = normalize(l + v);
     let nv = max(dot(n, v), 1e-4);
     let a = max(roughness * roughness, 1e-3);
-    let d = distribution_ggx(max(dot(n, h), 0.0), a);
-    let vis = visibility_smith(nv, nl, a);
+    let b = max(cross_roughness * cross_roughness, 1e-3);
+    let a2 = a * a;
+    let delta = b * b - a2;
+    let nh = max(dot(n, h), 0.0);
+    let th = dot(across, h);
+    let tv = dot(across, v);
+    let tl = dot(across, l);
+    let denom = 1.0 + nh * nh * (a2 - 1.0) - th * th * delta / (b * b);
+    let d = a2 * (a / b) / max(PI * denom * denom, 1e-7);
+    let gv = nl * sqrt(a2 + nv * nv * (1.0 - a2) + delta * tv * tv);
+    let gl = nv * sqrt(a2 + nl * nl * (1.0 - a2) + delta * tl * tl);
+    let vis = 0.5 / max(gv + gl, 1e-5);
     let f = fresnel_schlick(f0, max(dot(v, h), 0.0));
     let specular = d * vis * f;
     let diffuse = (vec3<f32>(1.0) - f) * albedo / PI;
@@ -207,33 +209,160 @@ fn direct_lobe(
 }
 "#;
 
+// Across a squashed bead q runs from -1 to 1. Depth q^4 gives it a broad
+// crown and a narrow weld. Box-filter depth and its slope using the integral
+// q^5/10 and the difference of endpoint heights, including across a weld.
+// On an incline the inscribed layer has run = height * |nz| / |nxy|.
+// From the original tangent plane a ray enters this layer at either its
+// lower tread or its upright face, whichever comes first. Mirroring Z
+// handles downward-facing surfaces with the same two intersections.
 const LAYER_PRELUDE: &str = r#"
 const LAYER_STEPS: i32 = 12;
 const LAYER_SHADOW_STEPS: i32 = 6;
+const UP: vec3<f32> = vec3<f32>(0.0, 0.0, 1.0);
+const TOP_ROAD_DIR: vec3<f32> = vec3<f32>(0.70710678, 0.70710678, 0.0);
 
-fn layer_footprint(z: f32) -> f32 {
-    return fwidth(z / LAYER_HEIGHT);
-}
-
-fn layer_attenuation(footprint: f32) -> f32 {
-    let reach = footprint * LAYER_SHADING_HARMONICS;
-    if (reach >= 1.0) {
+fn bead_filter(footprint: f32) -> f32 {
+    if (footprint >= 1.0) {
         return 0.0;
     }
-    let x = PI * reach;
+    let x = PI * footprint;
     if (x < 1e-4) {
         return 1.0;
     }
     return sin(x) / x;
 }
 
+fn bead_depth(u: f32) -> f32 {
+    let q = 2.0 * fract(u) - 1.0;
+    return (q * q) * (q * q);
+}
+
+fn bead_section(u: f32, footprint: f32) -> vec2<f32> {
+    let width = max(footprint, 0.002);
+    let ends = vec2<f32>(fract(u)) + vec2<f32>(-0.5, 0.5) * width;
+    let cell = floor(ends);
+    let q = 2.0 * (ends - cell) - 1.0;
+    let depth = (q * q) * (q * q);
+    let integral = 0.1 * q * depth + 0.2 * cell;
+    return vec2<f32>(integral.y - integral.x, depth.y - depth.x) / width;
+}
+
+fn flow_hash(cell: f32) -> f32 {
+    let h = fract(cell * 0.1031);
+    return fract(h * (h + 33.33) * (h + h)) - 0.5;
+}
+
+fn wall_flow(layers: f32, footprint: f32) -> f32 {
+    let band = layers * 0.25;
+    let cell = floor(band);
+    return mix(flow_hash(cell), flow_hash(cell + 1.0), smoothstep(0.0, 1.0, fract(band)))
+         * (1.0 - smoothstep(1.0, 4.0, footprint));
+}
+
+fn feed_drift(p: vec3<f32>) -> f32 {
+    let u = dot(p, vec3<f32>(0.17, 0.11, 0.73));
+    return mix(flow_hash(floor(u)), flow_hash(floor(u) + 1.0), smoothstep(0.0, 1.0, fract(u)));
+}
+
+struct Terrace {
+    pos: vec3<f32>,
+    normal: vec3<f32>,
+    lip: vec3<f32>,
+    visibility: f32,
+    contact: f32,
+}
+
+fn terrace_hit(p: vec3<f32>, n: vec3<f32>, view: vec3<f32>, key: vec3<f32>, footprint: f32) -> Terrace {
+    var hit = Terrace(p, n, vec3<f32>(0.0, 0.0, 1e4), 1.0, 1.0);
+    let k = length(n.xy);
+    let facing = smoothstep(0.025, 0.12, abs(n.z)) * smoothstep(0.008, 0.04, k);
+    let weight = facing * smoothstep(0.01, 0.08, dot(n, view)) * (1.0 - smoothstep(0.20, 0.65, footprint));
+    if (weight <= 0.0) { return hit; }
+    let outward = n.xy / k;
+    let up = sign(n.z);
+    let u = fract(p.z * up / LAYER_HEIGHT);
+    let run = LAYER_HEIGHT * abs(n.z) / k;
+    let lateral = dot(outward, view.xy);
+    var riser = 1e6;
+    var tread = 1e6;
+    if (lateral > 0.0) { riser = (1.0 - u) * run / lateral; }
+    if (up * view.z > 0.0) { tread = u * LAYER_HEIGHT / (up * view.z); }
+    let travel = min(tread, riser);
+    hit.pos = p - view * travel * weight;
+    let setback = clamp(travel * dot(n, view) / k, 0.0, run);
+    let height = clamp(LAYER_HEIGHT * u - travel * up * view.z, 0.0, LAYER_HEIGHT);
+    let shoulder = min(0.037, 0.35 * run);
+    var vertical = 0.5 * (1.0 - smoothstep(0.0, shoulder, LAYER_HEIGHT - height));
+    var root_dist = height;
+    if (tread <= riser) {
+        vertical = 0.5 + 0.5 * smoothstep(0.0, shoulder, setback);
+        root_dist = run - setback;
+        let cast_length = LAYER_HEIGHT * max(-dot(outward, key.xy), 0.0) / max(up * key.z, 0.05);
+        if (cast_length > 0.0) {
+            hit.visibility = mix(1.0, 0.25 + 0.75 * smoothstep(0.65 * cast_length, 1.35 * cast_length, root_dist), weight);
+        }
+        hit.lip = vec3<f32>(-outward, setback);
+    }
+    let face = normalize(vec3<f32>(outward * (1.0 - vertical), up * vertical));
+    hit.normal = normalize(mix(n, face, weight));
+    hit.contact = 1.0 - 0.24 * weight * exp2(-root_dist / max(shoulder, 0.002));
+    return hit;
+}
+
+fn lattice_hash(seed: vec4<u32>) -> vec4<f32> {
+    let a = (seed ^ (seed >> vec4<u32>(16u))) * 0x7feb352du;
+    let b = (a ^ (a >> vec4<u32>(15u))) * 0x846ca68bu;
+    return vec4<f32>(b >> vec4<u32>(8u)) * (1.0 / 16777216.0);
+}
+
+fn polymer_grain(p: vec3<f32>) -> vec3<f32> {
+    let cell = bitcast<vec3<u32>>(vec3<i32>(floor(p)));
+    let t = smoothstep(vec3<f32>(0.0), vec3<f32>(1.0), fract(p));
+    let corners = vec4<u32>(0u, 1u, 65537u, 65538u);
+    let seed = cell.x + cell.y * 65537u + cell.z * 0x9e3779b9u + corners;
+    let lo = lattice_hash(seed);
+    let hi = lattice_hash(seed + 0x9e3779b9u);
+    let h = mix(lo, hi, t.z);
+    let dz = hi - lo;
+    let f = fract(p);
+    return 6.0 * f * (1.0 - f) * vec3<f32>(
+        mix(h.y - h.x, h.w - h.z, t.y),
+        mix(h.z - h.x, h.w - h.y, t.x),
+        mix(mix(dz.x, dz.y, t.x), mix(dz.z, dz.w, t.x), t.y));
+}
+
+fn skin_bead(u: f32, footprint: f32, relief: f32, drift: f32, ray: f32) -> vec4<f32> {
+    let atten = bead_filter(2.0 * footprint);
+    if (footprint >= 1.0) { return vec4<f32>(0.0); }
+    var phase = u + 0.065 * drift;
+    let travel = relief * ray * atten;
+    if (abs(travel) > footprint * 0.25) {
+        var near = 0.0;
+        var far = 1.0;
+        for (var i = 0; i < 6; i++) {
+            let mid = (near + far) * 0.5;
+            if (mid < bead_depth(phase - travel * mid)) { near = mid; } else { far = mid; }
+        }
+        phase -= travel * (near + far) * 0.5;
+    }
+    let flow = flow_hash(floor(phase)) * atten;
+    let section = bead_section(phase, footprint);
+    let tint = 0.50 * (0.2 - section.x) * (1.0 - smoothstep(0.35, 1.0, footprint));
+    let drag = phase * 6.0 + drift * 0.18;
+    let streak = (flow_hash(floor(drag) + 1.0) - flow_hash(floor(drag)))
+               * (6.0 * fract(drag) * (1.0 - fract(drag))) * bead_filter(footprint * 6.0);
+    let slope = section.y * (1.0 + 0.32 * flow) + 1.65 * streak;
+    return vec4<f32>(slope * relief * atten, tint, atten * atten, flow);
+}
+
 fn layer_slope_amplitude(facing: f32) -> f32 {
-    return LAYER_RELIEF * facing * PI / LAYER_HEIGHT;
+    return 8.0 * LAYER_RELIEF * facing / LAYER_HEIGHT;
 }
 
 fn layer_roughness(base: f32, facing: f32, atten: f32) -> f32 {
     let amplitude = layer_slope_amplitude(facing);
-    let lost_variance = 0.5 * amplitude * amplitude * max(1.0 - atten * atten, 0.0);
+    let lost_variance = amplitude * amplitude * (1.0 - atten * atten) / 7.0;
     let alpha = base * base;
     return sqrt(sqrt(alpha * alpha + 2.0 * lost_variance));
 }
@@ -244,17 +373,14 @@ fn layer_facing(n: vec3<f32>) -> f32 {
 }
 
 fn layer_depth(z: f32, facing: f32, atten: f32) -> f32 {
-    let phase = z * (2.0 * PI) / LAYER_HEIGHT;
-    return LAYER_RELIEF * facing * 0.5 * (1.0 - atten * cos(phase));
-}
-
-fn layer_slope(z: f32, facing: f32, atten: f32) -> f32 {
-    let phase = z * (2.0 * PI) / LAYER_HEIGHT;
-    return LAYER_RELIEF * facing * atten * PI / LAYER_HEIGHT * sin(phase);
+    return LAYER_RELIEF * facing * mix(0.2, bead_depth(z / LAYER_HEIGHT), atten);
 }
 
 fn layer_march(wpos: vec3<f32>, n: vec3<f32>, v: vec3<f32>, facing: f32, atten: f32) -> vec3<f32> {
     let march = -v / max(dot(n, v), 0.08);
+    if (atten == 0.0) {
+        return wpos + march * (LAYER_RELIEF * facing * 0.2);
+    }
     let dt = LAYER_RELIEF / f32(LAYER_STEPS);
     var prev_t = 0.0;
     var prev_h = layer_depth(wpos.z, facing, atten);
@@ -274,17 +400,14 @@ fn layer_march(wpos: vec3<f32>, n: vec3<f32>, v: vec3<f32>, facing: f32, atten: 
     return wpos + march * t;
 }
 
-fn layer_normal(n: vec3<f32>, slope: f32) -> vec3<f32> {
-    let along = vec3<f32>(0.0, 0.0, 1.0) - n * n.z;
-    if (length(along) < 1e-4) {
-        return n;
-    }
+fn bead_normal(n: vec3<f32>, across: vec3<f32>, slope: f32) -> vec3<f32> {
+    let along = across - n * dot(n, across);
     return normalize(n + along * slope);
 }
 
 fn layer_self_shadow(hit: vec3<f32>, n: vec3<f32>, l: vec3<f32>, facing: f32, atten: f32) -> f32 {
     let nl = dot(n, l);
-    if (nl <= 0.0 || facing <= 0.0) {
+    if (nl <= 0.0 || nl >= abs(l.z) * layer_slope_amplitude(facing) * atten) {
         return 1.0;
     }
     let march = l / max(nl, 0.08);
@@ -299,6 +422,8 @@ fn layer_self_shadow(hit: vec3<f32>, n: vec3<f32>, l: vec3<f32>, facing: f32, at
 }
 "#;
 
+// The PCF kernel pairs adjacent box-filter weights into one bilinear compare.
+// At each end the weight includes the subtexel fraction of the kernel centre.
 const SCENE_BINDINGS: &str = r#"
 struct Scene {
     view_proj: mat4x4<f32>,
@@ -317,6 +442,55 @@ struct Scene {
 @group(0) @binding(2) var s_shadow: sampler_comparison;
 @group(0) @binding(3) var t_screen: texture_2d<f32>;
 @group(0) @binding(4) var s_screen: sampler;
+@group(0) @binding(5) var t_contours: texture_2d<u32>;
+@group(0) @binding(6) var t_underside: texture_depth_2d;
+@group(0) @binding(7) var t_rays: texture_2d<u32>;
+@group(0) @binding(8) var t_studio: texture_2d<f32>;
+@group(0) @binding(9) var t_table: texture_2d<f32>;
+@group(0) @binding(10) var s_photo: sampler;
+
+fn env_radiance(world: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let r = studio_frame(world);
+    let lod = 5.0 * roughness;
+    let margin = exp2(ceil(lod)) / 256.0;
+    let u = 0.5 + atan2(r.y, r.x + 1e-8) / (2.0 * PI);
+    let v = clamp(acos(clamp(r.z, -1.0, 1.0)) / PI, margin, 1.0 - margin);
+    return textureSampleLevel(t_studio, s_photo, vec2<f32>(u, v), lod).rgb;
+}
+
+fn contour_word(i: u32, width: u32) -> vec4<u32> {
+    return textureLoad(t_contours, vec2<i32>(i32(i % width), i32(i / width)), 0);
+}
+
+fn closest_lip(p: vec3<f32>) -> vec3<f32> {
+    let reach = 3.25 * TOP_ROAD_SPACING;
+    var best = reach * reach;
+    var across = TOP_ROAD_DIR.xy;
+    let width = textureDimensions(t_contours).x;
+    let end = contour_word(1u, width).z;
+    var i = 0u;
+    while (i < end) {
+        let header = contour_word(i + 1u, width);
+        let z = bitcast<vec2<f32>>(header.xy);
+        if (p.z < z.x - 0.002 || p.z > z.y + 0.002) { i = header.z; continue; }
+        let xy = bitcast<vec4<f32>>(contour_word(i, width));
+        if (header.w == 0u) {
+            let delta = max(max(xy.xy - p.xy, p.xy - xy.zw), vec2<f32>(0.0));
+            if (dot(delta, delta) >= best) { i = header.z; continue; }
+        } else {
+            let edge = xy.zw - xy.xy;
+            let v = p.xy - xy.xy;
+            let delta = v - edge * clamp(dot(v, edge) / dot(edge, edge), 0.0, 1.0);
+            let d2 = dot(delta, delta);
+            if (d2 < best) {
+                best = d2;
+                across = delta * inverseSqrt(max(d2, 1e-12));
+            }
+        }
+        i += 2u;
+    }
+    return vec3<f32>(across, sqrt(best));
+}
 
 fn screen_uv(frag: vec2<f32>) -> vec2<f32> {
     return (frag - scene.viewport.xy) / max(scene.viewport.zw, vec2<f32>(1.0));
@@ -349,30 +523,219 @@ fn shadow_factor(wpos: vec3<f32>, n: vec3<f32>) -> f32 {
      || coord.z < 0.0 || coord.z > 1.0) {
         return 1.0;
     }
-    let reference = coord.z - (0.0015 + slope * 0.004);
-    let taps = i32(scene.shadow.w);
-    var sum = 0.0;
-    var count = 0.0;
-    for (var y = -2; y <= 2; y = y + 1) {
-        for (var x = -2; x <= 2; x = x + 1) {
-            if (abs(x) > taps || abs(y) > taps) {
-                continue;
+    let radius = scene.shadow.w;
+    let texel = scene.shadow.y;
+    let reference = coord.z - texel * (0.3 + 0.5 * slope);
+    if (radius > 1.5) {
+        let right = normalize(cross(UP, key_dir));
+        let up = cross(key_dir, right);
+        let gradient = vec2<f32>(dot(n, right), -dot(n, up))
+                     / (SHADOW_DEPTH_TO_WIDTH * max(dot(n, key_dir), 0.18));
+        let angle = 2.399963 * scene.shadow.x + dot(wpos, vec3<f32>(0.31, 0.24, 0.13));
+        let spin = vec2<f32>(cos(angle), sin(angle));
+        let rotate = mat2x2<f32>(spin, vec2<f32>(-spin.y, spin.x));
+        let scale = SOFTBOX_TAN_RADIUS * SHADOW_DEPTH_TO_WIDTH;
+        let search = min(0.10, max(2.0 * texel, scale * coord.z));
+        let dims = vec2<i32>(textureDimensions(t_shadow));
+        var separation = 0.0;
+        var blockers = 0.0;
+        for (var i = 0u; i < 24u; i += 2u) {
+            let offset = rotate * SOFTBOX_DISK[i] * search;
+            let ij = clamp(vec2<i32>((coord.xy + offset) * vec2<f32>(dims)), vec2<i32>(0), dims - 1);
+            let sampled_offset = (vec2<f32>(ij) + 0.5) * texel - coord.xy;
+            let gap = reference + dot(gradient, sampled_offset) - textureLoad(t_shadow, ij, 0);
+            if (gap > texel) { separation += gap; blockers += 1.0; }
+        }
+        if (blockers > 0.0) {
+            let penumbra = min(search, scale * separation / blockers);
+            if (penumbra > 1.5 * texel) {
+                var visible = 0.0;
+                for (var i = 0u; i < 24u; i++) {
+                    let offset = rotate * SOFTBOX_DISK[i] * penumbra;
+                    visible += textureSampleCompareLevel(t_shadow, s_shadow, coord.xy + offset,
+                        reference + dot(gradient, offset));
+                }
+                return mix(1.0, visible / 24.0, CONTACT_SHADOW_STRENGTH);
             }
-            let offset = vec2<f32>(f32(x), f32(y)) * scene.shadow.y;
-            sum = sum + textureSampleCompareLevel(
-                t_shadow,
-                s_shadow,
-                coord.xy + offset,
-                reference
-            );
-            count = count + 1.0;
         }
     }
-    return mix(1.0, sum / max(count, 1.0), CONTACT_SHADOW_STRENGTH);
+    let grid = coord.xy / texel - 0.5;
+    let f = fract(grid);
+    let first = 2.0 - f;
+    let last = 1.0 + f;
+    let origin = floor(grid) + 0.5;
+    var offsets = array<vec2<f32>, 3>(origin - radius + 1.0 / first,
+        origin + 0.5, origin + radius + f / last);
+    var weights = array<vec2<f32>, 3>(first, vec2<f32>(2.0), last);
+    let pairs = i32(radius) + 1;
+    if (pairs == 2) {
+        offsets[1] = offsets[2];
+        weights[1] = last;
+    }
+    var sum = 0.0;
+    for (var y = 0; y < pairs; y++) {
+        for (var x = 0; x < pairs; x++) {
+            sum += weights[x].x * weights[y].y * textureSampleCompareLevel(
+                t_shadow,
+                s_shadow,
+                vec2<f32>(offsets[x].x, offsets[y].y) * texel,
+                reference
+            );
+        }
+    }
+    let width = 2.0 * radius + 1.0;
+    return mix(1.0, sum / (width * width), CONTACT_SHADOW_STRENGTH);
 }
 "#;
 
+// During orbit, approximate wall thickness from the key depth map. Once
+// stationary, follow each light sample through the shell and test the exit
+// point for occlusion by other walls.
+// The underside map stores clearance in UV units; concentrate taps near the
+// receiver and rotate the disk across accumulation samples.
 const SCENE_ENTRY_POINTS: &str = r#"
+fn studio_position(p: vec3<f32>) -> vec3<f32> {
+    return (p - scene.floor_plane.xyz) * (FLOOR_RADIUS_MULTIPLE / max(scene.floor_plane.w, 1e-3));
+}
+
+fn key_falloff(p: vec3<f32>) -> f32 {
+    let delta = p - scene.key_ldr.xyz * 4.0;
+    return 16.0 / max(dot(delta, delta), 8.0);
+}
+
+fn optical_path(p: vec3<f32>, dir: vec3<f32>, trace: bool) -> f32 {
+    if (trace) {
+        let distance = 0.012 + trace_mesh(p + dir * 0.012, dir, false).distance;
+        if (distance > 8.0) { return 0.0; }
+        let outside = p + dir * (distance + 0.012);
+        return select(distance, 0.0, trace_mesh(outside, dir, true).distance < 1e19);
+    }
+    let light = scene.light_vp * vec4<f32>(p, 1.0);
+    let uv = light.xy * vec2<f32>(0.5, -0.5) + 0.5;
+    let dims = vec2<i32>(textureDimensions(t_shadow));
+    let ij = vec2<i32>(uv * vec2<f32>(dims));
+    let depth = textureLoad(t_shadow, ij, 0);
+    return (light.z - depth) * SHADOW_DEPTH_TO_WIDTH * scene.shadow.z / scene.shadow.y;
+}
+
+fn transmitted_key(p: vec3<f32>, normal: vec3<f32>, pigment: vec3<f32>, dir: vec3<f32>, trace: bool) -> vec3<f32> {
+    let back = -dot(normal, dir);
+    if (back <= 0.0 || scene.shadow.x < 0.5) { return vec3<f32>(0.0); }
+    let path_mm = optical_path(p, dir, trace);
+    if (path_mm <= 0.0 || path_mm > 8.0) { return vec3<f32>(0.0); }
+    let extinction = vec3<f32>(2.8) - 1.65 * clamp(pigment, vec3<f32>(0.0), vec3<f32>(1.0));
+    return pigment * exp2(-path_mm * extinction) * (0.48 * back / PI);
+}
+
+fn floor_visibility(p: vec2<f32>) -> f32 {
+    if (scene.shadow.x < 0.5 || dot(p, p) > 1.96) { return 1.0; }
+    let uv = p * 0.5 + 0.5;
+    let dims = vec2<f32>(textureDimensions(t_underside));
+    let angle = 2.399963 * scene.shadow.x + dot(p, vec2<f32>(11.0, 17.0));
+    let spin = vec2<f32>(cos(angle), sin(angle));
+    let rotate = mat2x2<f32>(spin, vec2<f32>(-spin.y, spin.x));
+    var blocked = 0.0;
+    for (var i = 0u; i < 24u; i++) {
+        let disk = SOFTBOX_DISK[i];
+        let offset = rotate * disk * (0.19 * dot(disk, disk));
+        let at = uv + offset;
+        if (any(at < vec2<f32>(0.0)) || any(at >= vec2<f32>(1.0))) { continue; }
+        let gap = textureLoad(t_underside, vec2<i32>(at * dims), 0);
+        let r2 = dot(offset, offset);
+        if (gap < 1.0) { blocked += r2 / (r2 + gap * gap); }
+    }
+    return 1.0 - 0.94 * blocked / 24.0;
+}
+
+struct RayHit {
+    distance: f32,
+    normal: vec3<f32>,
+    colour: vec3<f32>,
+}
+
+fn ray_word(index: u32, width: u32) -> vec4<u32> {
+    return textureLoad(t_rays, vec2<i32>(i32(index % width), i32(index / width)), 0);
+}
+
+fn trace_mesh(origin: vec3<f32>, dir: vec3<f32>, any_hit: bool) -> RayHit {
+    let width = textureDimensions(t_rays).x;
+    let end = ray_word(0u, width).w;
+    let inv = select(vec3<f32>(-1.0), vec3<f32>(1.0), dir >= vec3<f32>(0.0)) / max(abs(dir), vec3<f32>(1e-8));
+    var hit = RayHit(1e20, vec3<f32>(0.0), vec3<f32>(0.0));
+    var i = 0u;
+    while (i < end) {
+        let lower = ray_word(i, width);
+        let upper = ray_word(i + 1u, width);
+        let a = (bitcast<vec3<f32>>(lower.xyz) - origin) * inv;
+        let b = (bitcast<vec3<f32>>(upper.xyz) - origin) * inv;
+        let near = min(a, b);
+        let far = max(a, b);
+        if (max(max(near.x, near.y), max(near.z, 0.0)) > min(min(far.x, far.y), min(far.z, hit.distance))) {
+            i = lower.w;
+            continue;
+        }
+        i += 2u;
+        for (var j = 0u; j < upper.w; j++) {
+            let vertex = bitcast<vec4<f32>>(ray_word(i, width));
+            let ab = bitcast<vec4<f32>>(ray_word(i + 1u, width));
+            let ac = bitcast<vec4<f32>>(ray_word(i + 2u, width));
+            i += 3u;
+            let h = cross(dir, ac.xyz);
+            let det = dot(ab.xyz, h);
+            if (abs(det) < 1e-9) { continue; }
+            let s = origin - vertex.xyz;
+            let u = dot(s, h) / det;
+            if (u < 0.0 || u > 1.0) { continue; }
+            let q = cross(s, ab.xyz);
+            let v = dot(dir, q) / det;
+            if (v < 0.0 || u + v > 1.0) { continue; }
+            let t = dot(ac.xyz, q) / det;
+            if (t <= 0.001 || t >= hit.distance) { continue; }
+            hit.distance = t;
+            if (any_hit) { return hit; }
+            hit.normal = normalize(cross(ab.xyz, ac.xyz)) * sign(det);
+            hit.colour = vec3<f32>(vertex.w, ab.w, ac.w);
+        }
+    }
+    return hit;
+}
+
+fn scatter(axis: vec3<f32>, disk: vec2<f32>) -> vec3<f32> {
+    let pole = select(UP, vec3<f32>(1.0, 0.0, 0.0), abs(axis.z) > 0.99);
+    let tangent = normalize(cross(axis, pole));
+    return normalize(axis + tangent * disk.x + cross(axis, tangent) * disk.y);
+}
+
+fn bounce_radiance(origin: vec3<f32>, ray: vec3<f32>, studio: vec3<f32>) -> vec3<f32> {
+    let hit = trace_mesh(origin, ray, false);
+    if (hit.distance > 1e19) { return studio; }
+    let point = origin + ray * hit.distance;
+    let n = hit.normal;
+    let key = max(dot(n, scene.key_ldr.xyz), 0.0);
+    var irradiance = env_irradiance(n) + FILL_COLOUR * max(dot(n, scene.fill_lines.xyz), 0.0) / PI;
+    if (key > 0.0) {
+        let light = scene.light_vp * vec4<f32>(point + n * scene.shadow.z, 1.0);
+        let uv = light.xy * vec2<f32>(0.5, -0.5) + 0.5;
+        let visible = textureSampleCompareLevel(t_shadow, s_shadow, uv, light.z - scene.shadow.y);
+        irradiance += KEY_COLOUR * (key * visible * key_falloff(studio_position(point)) / PI);
+    }
+    return hit.colour * irradiance;
+}
+
+fn light_disk(pixel: vec2<f32>) -> vec2<f32> {
+    let sample_id = u32(scene.shadow.x) - 2u;
+    let index = (sample_id * 17u) % 24u;
+    let noise = fract(52.9829189 * fract(dot(pixel, vec2<f32>(0.06711056, 0.00583715))));
+    let spin = (2.0 * noise + f32(sample_id / 24u)) * PI;
+    let rot = vec2<f32>(cos(spin), sin(spin));
+    return mat2x2<f32>(rot, vec2<f32>(-rot.y, rot.x)) * SOFTBOX_DISK[index];
+}
+
+fn unblocked(origin: vec3<f32>, n: vec3<f32>, dir: vec3<f32>) -> f32 {
+    if (dot(n, dir) <= 0.0) { return 0.0; }
+    return select(1.0, 0.0, trace_mesh(origin, dir, true).distance < 1e19);
+}
+
 struct MeshIn {
     @location(0) pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
@@ -406,7 +769,13 @@ fn fs_depth_normal(v: MeshOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_mesh(v: MeshOut) -> @location(0) vec4<f32> {
-    let atten = layer_attenuation(layer_footprint(v.wpos.z));
+    let trace = scene.toggles.z > 1.5;
+    let sample_width = select(1.0, 0.5, trace);
+    let wall_footprint = fwidth(v.wpos.z / LAYER_HEIGHT) * sample_width;
+    let layers = v.wpos.z / LAYER_HEIGHT;
+    let dx = dpdx(v.wpos.xy) * (sample_width / TOP_ROAD_SPACING);
+    let dy = dpdy(v.wpos.xy) * (sample_width / TOP_ROAD_SPACING);
+    let pixel_mm = max(max(length(dx), length(dy)) * TOP_ROAD_SPACING, wall_footprint * LAYER_HEIGHT);
     let eye = scene.eye_time.xyz;
     let key_dir = scene.key_ldr.xyz;
     var n = normalize(v.normal);
@@ -446,25 +815,138 @@ fn fs_mesh(v: MeshOut) -> @location(0) vec4<f32> {
         return scene_out(flagged);
     }
 
-    var wpos = v.wpos;
+    let surface_normal = n;
     var grooves = 1.0;
-    let lines = select(0.0, layer_facing(n), scene.fill_lines.w > 0.5);
-    if (lines > 0.0) {
-        wpos = layer_march(wpos, n, view, lines, atten);
-        grooves = layer_self_shadow(wpos, n, key_dir, lines, atten);
-        n = layer_normal(n, layer_slope(wpos.z, lines, atten));
+    var tint = 0.0;
+    var roughness = MATERIAL_ROUGHNESS;
+    var grain = vec3<f32>(0.0);
+    var base_roughness = MATERIAL_ROUGHNESS;
+    var contact = 1.0;
+    if (scene.fill_lines.w > 0.5) {
+        var hit = Terrace(v.wpos, n, vec3<f32>(0.0, 0.0, 1e4), 1.0, 1.0);
+        if (scene.toggles.z > 0.5) {
+            hit = terrace_hit(v.wpos, n, view, key_dir, wall_footprint);
+            n = hit.normal;
+            grooves = hit.visibility;
+            contact = hit.contact;
+        }
+        let drift = feed_drift(hit.pos);
+        let polish = 1.0 - smoothstep(0.018, 0.075, pixel_mm);
+        base_roughness = 0.39 + 0.035 * drift;
+        roughness = base_roughness;
+        let lines = layer_facing(n);
+        if (lines > 0.0) {
+            let feed = wall_flow(layers * 0.23, wall_footprint * 0.23);
+            let pulse = flow_hash(floor(layers)) * bead_filter(wall_footprint);
+            let flow = lines * (0.55 * wall_flow(layers, wall_footprint) + 0.22 * feed + 0.65 * pulse);
+            base_roughness += 0.14 * flow;
+            roughness = base_roughness;
+            grain = UP;
+            let atten = bead_filter(wall_footprint * LAYER_SHADING_HARMONICS);
+            if (wall_footprint < 1.0) {
+                let bead_pos = hit.pos + UP * (0.018 * drift + 0.012 * feed);
+                let wpos = layer_march(bead_pos, n, view, lines, atten);
+                grooves *= layer_self_shadow(wpos, n, key_dir, lines, atten);
+                let section = bead_section(wpos.z / LAYER_HEIGHT, wall_footprint);
+                n = bead_normal(n, UP, section.y * (LAYER_RELIEF / LAYER_HEIGHT) * lines * atten * (1.0 + 0.24 * flow));
+                tint = 0.55 * (0.2 - section.x) * lines * (1.0 - smoothstep(0.35, 1.0, wall_footprint));
+            }
+            roughness = min(1.0, layer_roughness(roughness, lines, atten));
+            tint += 0.095 * flow;
+        }
+
+        let top = smoothstep(0.92, 0.99, hit.normal.z);
+        if (top > 0.0) {
+            let even_layer = fract(round(hit.pos.z / LAYER_HEIGHT) * 0.5) < 0.5;
+            let road_dir = vec3<f32>(TOP_ROAD_DIR.x, select(-TOP_ROAD_DIR.y, TOP_ROAD_DIR.y,
+                even_layer), 0.0);
+            let road = dot(hit.pos, road_dir) / TOP_ROAD_SPACING;
+            let relief = (TOP_ROAD_RELIEF / TOP_ROAD_SPACING) * top;
+            var lip = hit.lip;
+            if (lip.z > 1000.0 && scene.toggles.y > 0.5) { lip = closest_lip(v.wpos); }
+            let turns = lip.z / TOP_ROAD_SPACING;
+            let perimeter = 1.0 - smoothstep(2.85, 3.15, turns);
+            var fill = vec4<f32>(0.0);
+            var rim = vec4<f32>(0.0);
+            let ray = view.xy / max(view.z, 0.12);
+            if (perimeter < 1.0) {
+                fill = skin_bead(road, abs(dot(dx, road_dir.xy)) + abs(dot(dy, road_dir.xy)), relief, drift, dot(ray, road_dir.xy));
+            }
+            if (perimeter > 0.0) {
+                rim = skin_bead(turns, abs(dot(dx, lip.xy)) + abs(dot(dy, lip.xy)), relief, drift, dot(ray, lip.xy));
+            }
+            let bead = mix(fill, rim, perimeter);
+            let slope = mix(road_dir * fill.x, vec3<f32>(lip.xy * rim.x, 0.0), perimeter);
+            n = normalize(n + slope - n * dot(slope, n));
+            if (hit.lip.z > 1000.0 && perimeter > 0.0) {
+                let shoulder = 0.48 * LAYER_HEIGHT;
+                let d = clamp(1.0 - lip.z / shoulder, 0.0, 1.0);
+                let roll = d * d * top * min(1.0, shoulder / max(pixel_mm, 0.001));
+                n = normalize(n - vec3<f32>(lip.xy, 0.0) * (1.3 * roll));
+            }
+            grain = select(road_dir, vec3<f32>(lip.xy, 0.0), perimeter > 0.5);
+            tint += top * (bead.y + 0.045 * bead.w);
+            base_roughness += top * 0.13 * bead.w;
+            roughness = sqrt(sqrt(pow(base_roughness, 4.0) + (128.0 / 7.0) * relief * relief * (1.0 - bead.z)));
+        }
+        if (polish > 0.0) {
+            let bump = polymer_grain(hit.pos / 0.075);
+            n = normalize(n + 0.075 * polish * (bump - n * dot(n, bump)));
+        }
+        grain -= n * dot(n, grain);
+        grain *= inverseSqrt(max(dot(grain, grain), 1e-6));
         nv = max(dot(n, view), 1e-4);
     }
 
-    let albedo = decode_srgb(v.color);
+    let albedo = decode_srgb(v.color) * (1.0 + tint);
     let f0 = vec3<f32>(MATERIAL_F0);
-    let roughness = min(1.0, layer_roughness(MATERIAL_ROUGHNESS, lines, atten));
-    let shadow = shadow_factor(wpos, n) * grooves;
-
-    var lit = direct_lobe(n, view, key_dir, albedo, f0, roughness) * KEY_COLOUR * shadow;
-    lit = lit + albedo / PI * FILL_COLOUR * max(dot(n, scene.fill_lines.xyz), 0.0);
-    lit = lit + albedo * select(env_irradiance(n), gi.rgb, scene.toggles.x > 0.5);
-    lit = lit + ibl_specular(env_radiance(reflect(-view, n), roughness), f0, roughness, nv, ao);
+    let p = studio_position(v.wpos);
+    let origin = v.wpos + surface_normal * 0.012;
+    var disk = vec2<f32>(0.0);
+    var key_sample = key_dir;
+    var fill_sample = scene.fill_lines.xyz;
+    var fill_visibility = ao;
+    var key_visibility = 1.0;
+    if (trace) {
+        disk = light_disk(v.clip.xy);
+        key_sample = scatter(key_dir, disk * SOFTBOX_TAN_RADIUS);
+        fill_sample = scatter(scene.fill_lines.xyz, disk * 0.19);
+        key_visibility = unblocked(origin, n, key_sample);
+        fill_visibility = unblocked(origin, n, fill_sample);
+    } else {
+        key_visibility = shadow_factor(v.wpos, surface_normal);
+    }
+    let shadow = key_visibility * grooves;
+    let key = direct_lobe(n, view, key_sample, albedo, f0, base_roughness, grain, roughness) * shadow;
+    let through = transmitted_key(v.wpos, surface_normal, albedo, key_sample, trace);
+    var lit = (key + through) * KEY_COLOUR * key_falloff(p);
+    roughness = sqrt(base_roughness * roughness);
+    let fill_width = select(sqrt(roughness * roughness + 0.14), roughness, trace);
+    lit += direct_lobe(n, view, fill_sample, albedo, f0, fill_width, grain, fill_width)
+         * FILL_COLOUR * fill_visibility;
+    var indirect = env_irradiance(n);
+    if (scene.toggles.x > 0.5) {
+        indirect *= gi.rgb / max(env_irradiance(surface_normal), vec3<f32>(0.025));
+    }
+    if (trace) {
+        let tangent_disk = vec2<f32>(disk.y, -disk.x);
+        let cosine = sqrt(max(1.0 - dot(disk, disk), 1e-5));
+        let diffuse_ray = scatter(surface_normal, tangent_disk / cosine);
+        let sky = env_radiance(diffuse_ray, 0.5);
+        let bounce = bounce_radiance(origin, diffuse_ray, sky);
+        let corrected = env_irradiance(n) + bounce - sky;
+        indirect = mix(indirect, corrected, 0.65);
+    }
+    lit += (1.0 - MATERIAL_F0) * albedo * indirect * contact;
+    let reflected = reflect(-view, n);
+    var studio = env_radiance(reflected, roughness);
+    if (trace) {
+        let ray = scatter(reflected, disk * (1.8 * roughness * roughness));
+        if (dot(ray, surface_normal) > 0.0) {
+            studio = bounce_radiance(origin, ray, studio);
+        }
+    }
+    lit = lit + ibl_specular(studio, f0, roughness, nv, ao * contact);
 
     return scene_out(lit);
 }
@@ -477,7 +959,7 @@ struct FullscreenOut {
 fn vs_backdrop(@builtin(vertex_index) index: u32) -> FullscreenOut {
     var out: FullscreenOut;
     let p = vec2<f32>(f32((index << 1u) & 2u), f32(index & 2u));
-    out.clip = vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+    out.clip = vec4<f32>(p * 2.0 - 1.0, 1.0, 1.0);
     return out;
 }
 
@@ -505,31 +987,61 @@ fn vs_floor(@builtin(vertex_index) index: u32) -> FloorOut {
 fn fs_floor(v: FloorOut) -> @location(0) vec4<f32> {
     let uv = screen_uv(v.clip.xy);
     let backdrop = backdrop_linear(uv);
-    let radial = length(v.wpos.xy - scene.floor_plane.xy) / max(scene.floor_plane.w, 1e-3);
-    let presence = (1.0 - smoothstep(1.0 - FLOOR_FADE_FRACTION, 1.0, radial)) * scene.toggles.y;
+    let p = studio_position(v.wpos);
+    let radial = length(p.xy) / FLOOR_RADIUS_MULTIPLE;
+    let grain_axis = vec2<f32>(0.928477, 0.371391);
+    let across = vec2<f32>(-grain_axis.y, grain_axis.x);
+    let st = vec2<f32>(dot(v.wpos.xy, across), dot(v.wpos.xy, grain_axis)) / 375.0 + 0.5;
+    let footprint = max(length(dpdx(st)), length(dpdy(st))) * 1024.0;
+    let presence = (1.0 - smoothstep(FLOOR_FADE_FRACTION, 1.0, radial)) * scene.toggles.y;
     if (presence <= 0.0) {
         return scene_out(backdrop);
     }
 
-    let n = vec3<f32>(0.0, 0.0, 1.0);
+    let visibility = floor_visibility(p.xy);
+    let lod = log2(max(footprint, 1.0));
+    let wood = textureSampleLevel(t_table, s_photo, st, lod);
+    let varnish = sqrt(wood.a * wood.a + 0.085);
+    let delta = vec2<f32>(1.0 / 1024.0, 0.0);
+    let pores = textureSampleLevel(t_table, s_photo, st + delta, lod).a
+              - textureSampleLevel(t_table, s_photo, st - delta, lod).a;
+    let n = normalize(UP + vec3<f32>(across * (0.2 * pores), 0.0));
     let view = normalize(scene.eye_time.xyz - v.wpos);
     let nv = max(dot(n, view), 1e-4);
     let f0 = vec3<f32>(MATERIAL_F0);
-    let shadow = shadow_factor(v.wpos, n);
+    let origin = v.wpos + UP * 0.012;
+    var disk = vec2<f32>(0.0);
+    var key_dir = scene.key_ldr.xyz;
+    var fill_dir = scene.fill_lines.xyz;
+    var shadow = 1.0;
+    var fill_visibility = visibility;
+    if (scene.toggles.x > 0.5) {
+        disk = light_disk(v.clip.xy);
+        key_dir = scatter(key_dir, disk * SOFTBOX_TAN_RADIUS);
+        fill_dir = scatter(fill_dir, disk * 0.19);
+        shadow = unblocked(origin, n, key_dir);
+        fill_visibility = unblocked(origin, n, fill_dir);
+    } else {
+        shadow = shadow_factor(v.wpos, UP);
+    }
+    var lit = direct_lobe(n, view, key_dir, wood.rgb, f0, varnish, vec3<f32>(0.0), varnish)
+            * KEY_COLOUR * shadow * key_falloff(p);
+    lit += direct_lobe(n, view, fill_dir, wood.rgb, f0, varnish, vec3<f32>(0.0), varnish)
+         * FILL_COLOUR * fill_visibility;
+    lit += wood.rgb * env_irradiance(n) * visibility;
 
-    var lit = direct_lobe(n, view, scene.key_ldr.xyz, FLOOR_ALBEDO, f0, FLOOR_ROUGHNESS)
-            * KEY_COLOUR * shadow;
-    lit = lit + FLOOR_ALBEDO / PI * FILL_COLOUR * max(dot(n, scene.fill_lines.xyz), 0.0);
-    lit = lit + FLOOR_ALBEDO * env_irradiance(n);
-
-    var radiance = env_radiance(reflect(-view, n), FLOOR_ROUGHNESS);
-    if (scene.toggles.z > 0.5) {
+    let reflected_view = reflect(-view, n);
+    var radiance = env_radiance(reflected_view, varnish) * visibility;
+    if (scene.toggles.x > 0.5) {
+        let ray = scatter(reflected_view, disk * (1.8 * varnish * varnish));
+        if (ray.z > 0.0) { radiance = bounce_radiance(origin, ray, radiance); }
+    } else if (scene.toggles.z > 0.5) {
         let mirror = textureSampleLevel(t_screen, s_screen, uv, 0.0);
         let reflected = mirror.rgb / max(mirror.a, 1e-4);
         let coverage = clamp(mirror.a * REFLECTION_STRENGTH, 0.0, 1.0);
         radiance = mix(radiance, reflected, coverage);
     }
-    lit = lit + ibl_specular(radiance, f0, FLOOR_ROUGHNESS, nv, 1.0);
+    lit = lit + ibl_specular(radiance, f0, varnish, nv, 1.0);
 
     return scene_out(mix(backdrop, lit, presence));
 }
@@ -650,8 +1162,7 @@ fn fs_occlusion(v: FullscreenOut) -> @location(0) vec4<f32> {
     let n = normalize(textureSampleLevel(t_aux, s_linear, uv, 0.0).rgb * 2.0 - 1.0);
     let origin_dist = distance(origin, eye);
     var occlusion = 0.0;
-    var weight = 0.0;
-    var bent = vec3<f32>(0.0);
+    var bent = n * ((2.0 / 3.0) * f32(samples));
     var bounce = vec3<f32>(0.0);
     let basis = tangent_basis(n);
     let rotation = gradient_noise(v.clip.xy + vec2<f32>(post.flags.y * 5.588238));
@@ -666,7 +1177,8 @@ fn fs_occlusion(v: FullscreenOut) -> @location(0) vec4<f32> {
         let dir = basis.tangent * (cos(angle) * ring)
                 + basis.bitangent * (sin(angle) * ring)
                 + n * sqrt(max(1.0 - slice, 0.0));
-        let span = mix(0.25, 1.0, fract(slice + rotation));
+        let reach_sample = fract(slice * 7.0 + rotation);
+        let span = 0.13 + 3.4 * reach_sample * reach_sample;
         let sample_pos = lifted + dir * radius * span;
         let clip = post.view_proj * vec4<f32>(sample_pos, 1.0);
         if (clip.w <= 1e-5) {
@@ -678,9 +1190,7 @@ fn fs_occlusion(v: FullscreenOut) -> @location(0) vec4<f32> {
             continue;
         }
         let surface = world_at(sample_uv);
-        weight = weight + 1.0;
         if (surface.depth >= 1.0) {
-            bent = bent + dir;
             continue;
         }
         let surface_dist = distance(surface.world, eye);
@@ -689,29 +1199,30 @@ fn fs_occlusion(v: FullscreenOut) -> @location(0) vec4<f32> {
             let range = smoothstep(
                 0.0,
                 1.0,
-                radius / max(abs(origin_dist - surface_dist), 1e-4)
+                radius * max(1.0, span) / max(abs(origin_dist - surface_dist), 1e-4)
             );
             occlusion = occlusion + range;
+            bent = bent - dir * range;
             if (bounce_enabled > 0.5) {
                 let toward = surface.world - origin;
                 let reach = length(toward);
                 var facing = 0.0;
                 if (reach > 1e-5) {
-                    facing = max(dot(n, toward / reach), 0.0);
+                    let emitter = textureSampleLevel(t_aux, s_linear, sample_uv, 0.0).rgb * 2.0 - 1.0;
+                    let ray = toward / reach;
+                    facing = max(dot(n, ray), 0.0) * max(dot(emitter, -ray), 0.0);
                 }
                 let history = textureSampleLevel(t_previous, s_linear, sample_uv, 0.0).rgb;
                 if (dot(history, vec3<f32>(1.0)) < GI_BOUNCE_HISTORY_CEILING) {
                     bounce = bounce + history * range * facing;
                 }
             }
-        } else {
-            bent = bent + dir;
         }
     }
-    let ao = 1.0 - occlusion / max(weight, 1.0);
-    let bent_normal = select(n, normalize(bent), dot(bent, bent) > 1e-8);
+    let ao = 1.0 - occlusion / f32(samples);
+    let bent_normal = select(n, bent * inverseSqrt(max(dot(bent, bent), 1e-8)), dot(n, bent) > 1e-4);
     let indirect = env_irradiance(bent_normal) * ao
-                 + bounce * GI_BOUNCE_STRENGTH / max(weight, 1.0);
+                 + bounce * GI_BOUNCE_STRENGTH / f32(samples);
     return vec4<f32>(indirect, ao);
 }
 "#;
@@ -774,58 +1285,17 @@ fn fs_bloom_bright(v: FullscreenOut) -> @location(0) vec4<f32> {
     return vec4<f32>(c * contribution, 1.0);
 }
 
-const DOF_TAPS: i32 = 16;
-const GOLDEN_ANGLE: f32 = 2.39996323;
-
-fn circle_of_confusion(uv: vec2<f32>) -> f32 {
-    let focus = post.params.z;
-    let aperture = post.params.w;
-    return clamp(
-        abs(view_depth(uv) - focus) / max(focus, 1e-3) * aperture,
-        0.0,
-        DOF_MAX_RADIUS
-    );
-}
-
-fn gather_defocus(uv: vec2<f32>, texel: vec2<f32>, coc: f32) -> vec3<f32> {
-    let centre_depth = view_depth(uv);
-    var sum = source_at(uv).rgb;
-    var weight = 1.0;
-    for (var i = 1; i <= DOF_TAPS; i = i + 1) {
-        let t = f32(i) / f32(DOF_TAPS);
-        let angle = f32(i) * GOLDEN_ANGLE;
-        let reach = sqrt(t) * coc;
-        let at = uv + vec2<f32>(cos(angle), sin(angle)) * reach * texel;
-        let in_front = view_depth(at) < centre_depth;
-        let spreads_this_far = circle_of_confusion(at) >= reach;
-        let w = select(1.0, select(0.0, 1.0, spreads_this_far), in_front);
-        sum = sum + source_at(at).rgb * w;
-        weight = weight + w;
-    }
-    return sum / max(weight, 1e-4);
-}
-
 @fragment
 fn fs_resolve(v: FullscreenOut) -> @location(0) vec4<f32> {
     let texel = post_texel();
     let uv = v.clip.xy * texel;
     var c = source_at(uv).rgb;
-    if (post.params.w > 0.0 && depth_at(uv) < 1.0) {
-        let coc = circle_of_confusion(uv);
-        if (coc > 1.0) {
-            c = gather_defocus(uv, texel, coc);
-        }
-    }
     if (post.flags.z > 0.5) {
         c = c + textureSampleLevel(t_aux, s_linear, uv, 0.0).rgb * BLOOM_INTENSITY;
     }
-    let radial = length((uv - 0.5) * 2.0);
-    let vignette = mix(
-        1.0 - VIGNETTE_STRENGTH,
-        1.0,
-        smoothstep(1.0, VIGNETTE_RADIUS, radial)
-    );
-    c = c * vignette;
+    let radial = (uv - 0.5) * 2.0;
+    let lens = 1.0 + 0.25 * VIGNETTE_STRENGTH * dot(radial, radial) / (VIGNETTE_RADIUS * VIGNETTE_RADIUS);
+    c /= lens * lens;
     return vec4<f32>(scene_rgb(c, post.flags.w), 1.0);
 }
 
@@ -963,8 +1433,17 @@ fn fs_line(v: LineOut) -> @location(0) vec4<f32> {
 "#;
 
 pub fn scene_module() -> String {
+    use std::fmt::Write;
+    // Orthographic depth spans (depth_margin + 2) radii; UV spans two.
+    let mut softbox = format!("const SHADOW_DEPTH_TO_WIDTH: f32 = {:.6};\nconst SOFTBOX_TAN_RADIUS: f32 = 0.24;\nconst SOFTBOX_DISK = array<vec2<f32>, 24>(\n", (scene::SHADOW_DEPTH_MARGIN + 2.0) * 0.5);
+    for i in 0..24 {
+        let r = ((i as f32 + 0.5) / 24.0).sqrt();
+        let (s, c) = (i as f32 * 2.399_963_1).sin_cos();
+        writeln!(softbox, "vec2<f32>({:.7}, {:.7}),", r * c, r * s).unwrap();
+    }
+    softbox.push_str(");\n");
     format!(
-        "{}{}{}{}{}{}",
+        "{softbox}{}{}{}{}{}{}",
         constants(),
         COLOUR_PRELUDE,
         BRDF_PRELUDE,
@@ -1077,7 +1556,7 @@ mod tests {
     fn scene_constants_reach_the_shader_as_literals_rather_than_uniforms() {
         let source = scene_module();
         assert!(source.contains(&format!("{:.4}", scene::MATERIAL_ROUGHNESS)));
-        assert!(source.contains(&format!("{:.6}", scene::ENV_SKY.x)));
+        assert!(source.contains(&format!("{:.6}", scene::KEY_COLOUR.x)));
         assert!(post_module().contains(&format!("{:.4}", scene::VIGNETTE_STRENGTH)));
         assert!(post_module().contains(&format!("{:.4}", scene::BLOOM_THRESHOLD)));
         assert!(line_module().contains(&format!("{:.4}", scene::LINE_HDR_GAIN)));
@@ -1134,8 +1613,8 @@ mod tests {
     #[test]
     fn ambient_specular_is_never_darkened_by_the_directional_shadow() {
         let source = scene_module();
-        assert!(!source.contains("ibl_specular(radiance, f0, FLOOR_ROUGHNESS, nv, shadow)"));
-        assert!(source.contains("ibl_specular(radiance, f0, FLOOR_ROUGHNESS, nv, 1.0)"));
+        assert!(!source.contains("ibl_specular(radiance, f0, varnish, nv, shadow)"));
+        assert!(source.contains("ibl_specular(radiance, f0, varnish, nv, 1.0)"));
     }
 
     #[test]
@@ -1151,11 +1630,6 @@ mod tests {
     fn layer_lines_march_the_relief_rather_than_only_tinting_the_normal() {
         let source = scene_module();
         assert!(source.contains("fn layer_march("));
-        assert!(source.contains("wpos = layer_march(wpos, n, view, lines, atten)"));
-        assert!(
-            source.contains("shadow_factor(wpos, n)"),
-            "shading must use the parallax-corrected position, not the rasterised one",
-        );
         assert!(source.contains("layer_self_shadow(wpos, n, key_dir, lines, atten)"));
         assert!(source.contains(&format!("{:.4}", scene::LAYER_HEIGHT)));
     }
@@ -1171,20 +1645,10 @@ mod tests {
 
     fn layer_roughness(base: f32, facing: f32, atten: f32) -> f32 {
         let amplitude =
-            scene::LAYER_RELIEF * facing * std::f32::consts::PI / scene::LAYER_HEIGHT;
-        let lost = 0.5 * amplitude * amplitude * (1.0 - atten * atten).max(0.0);
+            8.0 * scene::LAYER_RELIEF * facing / scene::LAYER_HEIGHT;
+        let lost = amplitude * amplitude * (1.0 - atten * atten) / 7.0;
         let alpha = base * base;
         (alpha * alpha + 2.0 * lost).sqrt().sqrt()
-    }
-
-    #[test]
-    fn layer_lines_are_prefiltered_in_place_rather_than_faded_out() {
-        let source = scene_module();
-        assert!(source.contains("let atten = layer_attenuation(layer_footprint(v.wpos.z));"));
-        assert!(
-            source.contains("atten * cos(phase)"),
-            "the profile must be prefiltered in place, converging to its own mean",
-        );
     }
 
     #[test]
@@ -1260,7 +1724,7 @@ mod tests {
     fn the_shader_derives_its_roughness_rather_than_adding_a_tuned_constant() {
         let source = scene_module();
         assert!(source.contains("fn layer_roughness(base: f32, facing: f32, atten: f32)"));
-        assert!(source.contains("let roughness = min(1.0, layer_roughness(MATERIAL_ROUGHNESS, lines, atten));"));
+        assert!(source.contains("roughness = min(1.0, layer_roughness(roughness, lines, atten));"));
         assert!(!source.contains("LAYER_SPECULAR_SPREAD"));
     }
 
@@ -1477,27 +1941,6 @@ mod tests {
         );
         assert!(!source.contains("depth * 2.0 - 1.0"));
         assert!(source.contains("out.depth, 1.0)"));
-    }
-
-    #[test]
-    fn the_backdrop_is_never_defocused_so_it_cannot_gather_the_silhouette() {
-        assert!(
-            post_module().contains("post.params.w > 0.0 && depth_at(uv) < 1.0"),
-            "background pixels hold cleared depth, which reads as the far plane and \
-             saturates the circle of confusion into a halo around the model",
-        );
-    }
-
-    #[test]
-    fn a_nearer_defocus_tap_contributes_only_where_its_own_blur_reaches() {
-        let source = post_module();
-        assert!(source.contains("let in_front = view_depth(at) < centre_depth;"));
-        assert!(source.contains("let spreads_this_far = circle_of_confusion(at) >= reach;"));
-        assert!(
-            !source.contains("step(coc * 0.35, circle_of_confusion(at))"),
-            "comparing circle-of-confusion magnitudes passes a near foreground tap and a \
-             far background tap alike, which is what bled the model outward",
-        );
     }
 
     #[test]

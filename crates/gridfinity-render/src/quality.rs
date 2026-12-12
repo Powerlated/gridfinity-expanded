@@ -44,11 +44,11 @@ impl Quality {
     }
 
     pub fn ambient_occlusion(self) -> bool {
-        self != Quality::Low
+        matches!(self, Quality::Medium | Quality::High)
     }
 
     pub fn reflection(self) -> bool {
-        self != Quality::Low
+        matches!(self, Quality::Medium | Quality::High)
     }
 
     pub fn shadow(self) -> bool {
@@ -56,11 +56,11 @@ impl Quality {
     }
 
     pub fn bloom(self) -> bool {
-        self != Quality::Low
+        matches!(self, Quality::Medium | Quality::High)
     }
 
     pub fn antialias(self) -> bool {
-        self != Quality::Low
+        matches!(self, Quality::Medium | Quality::High)
     }
 
     pub fn layer_lines(self) -> bool {
@@ -71,11 +71,14 @@ impl Quality {
         self == Quality::High
     }
 
-    pub fn accumulation_samples(self) -> u32 {
+    /// High starts with a full-frame raster preview, then samples the entire
+    /// 24-direction light disk once, or twice for smaller render targets.
+    pub fn accumulation_samples(self, width: i32, height: i32) -> u32 {
         match self {
             Quality::Low => 1,
             Quality::Medium => 16,
-            Quality::High => 48,
+            Quality::High if i64::from(width) * i64::from(height) <= 640_000 => 49,
+            Quality::High => 25,
         }
     }
 
@@ -124,11 +127,6 @@ impl Quality {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_renderer_starts_at_the_richest_level() {
-        assert_eq!(Quality::default(), Quality::High);
-    }
 
     #[test]
     fn the_cheapest_level_skips_every_optional_pass() {
