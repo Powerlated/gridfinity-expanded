@@ -458,8 +458,15 @@ fn env_radiance(world: vec3<f32>, roughness: f32) -> vec3<f32> {
     return textureSampleLevel(t_studio, s_photo, vec2<f32>(u, v), lod).rgb;
 }
 
+fn word_coord(i: u32, width: u32) -> vec2<u32> {
+    if ((width & (width - 1u)) != 0u) {
+        return vec2<u32>(i % width, i / width);
+    }
+    return vec2<u32>(i & (width - 1u), i >> firstTrailingBit(width));
+}
+
 fn contour_word(i: u32, width: u32) -> vec4<u32> {
-    return textureLoad(t_contours, vec2<i32>(i32(i % width), i32(i / width)), 0);
+    return textureLoad(t_contours, word_coord(i, width), 0);
 }
 
 fn closest_lip(p: vec3<f32>) -> vec3<f32> {
@@ -654,28 +661,26 @@ struct RayHit {
 }
 
 fn ray_word(index: u32, width: u32) -> vec4<u32> {
-    return textureLoad(t_rays, vec2<i32>(i32(index % width), i32(index / width)), 0);
+    return textureLoad(t_rays, word_coord(index, width), 0);
 }
 
 fn trace_mesh(origin: vec3<f32>, dir: vec3<f32>, any_hit: bool) -> RayHit {
     let width = textureDimensions(t_rays).x;
-    let end = ray_word(0u, width).w;
+    let root = ray_word(0u, width);
     let inv = select(vec3<f32>(-1.0), vec3<f32>(1.0), dir >= vec3<f32>(0.0)) / max(abs(dir), vec3<f32>(1e-8));
     var hit = RayHit(1e20, vec3<f32>(0.0), vec3<f32>(0.0));
     var i = 0u;
-    while (i < end) {
-        let lower = ray_word(i, width);
+    var lower = root;
+    loop {
         let upper = ray_word(i + 1u, width);
         let a = (bitcast<vec3<f32>>(lower.xyz) - origin) * inv;
         let b = (bitcast<vec3<f32>>(upper.xyz) - origin) * inv;
         let near = min(a, b);
         let far = max(a, b);
-        if (max(max(near.x, near.y), max(near.z, 0.0)) > min(min(far.x, far.y), min(far.z, hit.distance))) {
-            i = lower.w;
-            continue;
-        }
-        i += 2u;
-        for (var j = 0u; j < upper.w; j++) {
+        let intersects = max(max(near.x, near.y), max(near.z, 0.0)) <= min(min(far.x, far.y), min(far.z, hit.distance));
+        let count = select(0u, upper.w, intersects);
+        i = select(lower.w, i + 2u, intersects);
+        for (var j = 0u; j < count; j++) {
             let vertex = bitcast<vec4<f32>>(ray_word(i, width));
             let ab = bitcast<vec4<f32>>(ray_word(i + 1u, width));
             let ac = bitcast<vec4<f32>>(ray_word(i + 2u, width));
@@ -696,6 +701,8 @@ fn trace_mesh(origin: vec3<f32>, dir: vec3<f32>, any_hit: bool) -> RayHit {
             hit.normal = normalize(cross(ab.xyz, ac.xyz)) * sign(det);
             hit.colour = vec3<f32>(vertex.w, ab.w, ac.w);
         }
+        if (i >= root.w) { break; }
+        lower = ray_word(i, width);
     }
     return hit;
 }
@@ -744,7 +751,7 @@ struct MeshIn {
 }
 
 struct MeshOut {
-    @builtin(position) clip: vec4<f32>,
+    @builtin(position) @invariant clip: vec4<f32>,
     @location(0) normal: vec3<f32>,
     @location(1) wpos: vec3<f32>,
     @location(2) color: vec3<f32>,
@@ -769,7 +776,7 @@ fn fs_depth_normal(v: MeshOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_mesh(v: MeshOut) -> @location(0) vec4<f32> {
-    let trace = scene.toggles.z > 1.5;
+    let trace = TRACING;
     let sample_width = select(1.0, 0.5, trace);
     let wall_footprint = fwidth(v.wpos.z / LAYER_HEIGHT) * sample_width;
     let layers = v.wpos.z / LAYER_HEIGHT;
@@ -1015,7 +1022,7 @@ fn fs_floor(v: FloorOut) -> @location(0) vec4<f32> {
     var fill_dir = scene.fill_lines.xyz;
     var shadow = 1.0;
     var fill_visibility = visibility;
-    if (scene.toggles.x > 0.5) {
+    if (TRACING) {
         disk = light_disk(v.clip.xy);
         key_dir = scatter(key_dir, disk * SOFTBOX_TAN_RADIUS);
         fill_dir = scatter(fill_dir, disk * 0.19);
@@ -1032,7 +1039,7 @@ fn fs_floor(v: FloorOut) -> @location(0) vec4<f32> {
 
     let reflected_view = reflect(-view, n);
     var radiance = env_radiance(reflected_view, varnish) * visibility;
-    if (scene.toggles.x > 0.5) {
+    if (TRACING) {
         let ray = scatter(reflected_view, disk * (1.8 * varnish * varnish));
         if (ray.z > 0.0) { radiance = bounce_radiance(origin, ray, radiance); }
     } else if (scene.toggles.z > 0.5) {
@@ -1232,6 +1239,9 @@ const POST_ENTRY_POINTS: &str = r#"
 fn fs_bilateral_blur(v: FullscreenOut) -> @location(0) vec4<f32> {
     let texel = post_texel();
     let uv = v.clip.xy * texel;
+    if (post.flags.x > 0.5 && depth_at(uv) >= 1.0) {
+        return vec4<f32>(1.0);
+    }
     let centre = view_depth(uv);
     let tolerance = post.params.y;
     var sum = source_at(uv);
@@ -1432,7 +1442,7 @@ fn fs_line(v: LineOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-pub fn scene_module() -> String {
+pub fn scene_module(tracing: bool) -> String {
     use std::fmt::Write;
     // Orthographic depth spans (depth_margin + 2) radii; UV spans two.
     let mut softbox = format!("const SHADOW_DEPTH_TO_WIDTH: f32 = {:.6};\nconst SOFTBOX_TAN_RADIUS: f32 = 0.24;\nconst SOFTBOX_DISK = array<vec2<f32>, 24>(\n", (scene::SHADOW_DEPTH_MARGIN + 2.0) * 0.5);
@@ -1443,7 +1453,7 @@ pub fn scene_module() -> String {
     }
     softbox.push_str(");\n");
     format!(
-        "{softbox}{}{}{}{}{}{}",
+        "const TRACING: bool = {tracing};\n{softbox}{}{}{}{}{}{}",
         constants(),
         COLOUR_PRELUDE,
         BRDF_PRELUDE,
@@ -1472,9 +1482,14 @@ pub fn line_module() -> String {
 mod tests {
     use super::*;
 
-    fn every_module() -> [(&'static str, String); 3] {
+    fn scene_module() -> String {
+        super::scene_module(false)
+    }
+
+    fn every_module() -> [(&'static str, String); 4] {
         [
             ("scene", scene_module()),
+            ("traced scene", super::scene_module(true)),
             ("post", post_module()),
             ("line", line_module()),
         ]
@@ -1507,11 +1522,10 @@ mod tests {
 
     #[test]
     fn the_modules_declare_exactly_the_entry_points_the_pipelines_ask_for() {
-        let expected: [(&str, &[&str]); 3] = [
-            ("scene", &["vs_mesh", "fs_depth_normal", "fs_mesh", "vs_backdrop", "fs_backdrop", "vs_floor", "fs_floor"]),
-            (
-                "post",
-                &[
+        for (name, source) in every_module() {
+            let entries: &[&str] = match name {
+                "scene" | "traced scene" => &["vs_mesh", "fs_depth_normal", "fs_mesh", "vs_backdrop", "fs_backdrop", "vs_floor", "fs_floor"],
+                "post" => &[
                     "vs_fullscreen",
                     "fs_occlusion",
                     "fs_bilateral_blur",
@@ -1521,10 +1535,9 @@ mod tests {
                     "fs_copy",
                     "fs_fxaa",
                 ],
-            ),
-            ("line", &["vs_line", "fs_line"]),
-        ];
-        for ((name, source), (_, entries)) in every_module().into_iter().zip(expected) {
+                "line" => &["vs_line", "fs_line"],
+                _ => panic!("unknown module {name}"),
+            };
             let module = naga::front::wgsl::parse_str(&source).expect("valid wgsl");
             let found: Vec<&str> =
                 module.entry_points.iter().map(|e| e.name.as_str()).collect();

@@ -105,13 +105,13 @@ pub struct Pipelines {
     pub post_layout: wgpu::BindGroupLayout,
     pub line_layout: wgpu::BindGroupLayout,
 
-    pub mesh: wgpu::RenderPipeline,
-    pub mesh_biased: wgpu::RenderPipeline,
+    pub mesh: [wgpu::RenderPipeline; 2],
+    pub mesh_biased: [wgpu::RenderPipeline; 2],
     pub mesh_reflection: wgpu::RenderPipeline,
     pub depth_normal: wgpu::RenderPipeline,
     pub shadow: wgpu::RenderPipeline,
     pub backdrop: wgpu::RenderPipeline,
-    pub floor: wgpu::RenderPipeline,
+    pub floor: [wgpu::RenderPipeline; 2],
     pub line_near: wgpu::RenderPipeline,
     pub line_far: wgpu::RenderPipeline,
 
@@ -138,7 +138,11 @@ pub struct Pipelines {
 }
 
 impl Pipelines {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, colour: wgpu::TextureFormat) -> Pipelines {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        colour: wgpu::TextureFormat,
+    ) -> Pipelines {
         let photo = |label, width, height, mip_level_count, format, data: &[u8]| {
             let descriptor = wgpu::TextureDescriptor {
                 label: Some(label),
@@ -153,7 +157,8 @@ impl Pipelines {
             device.create_texture_with_data(queue, &descriptor, Default::default(), data)
                 .create_view(&Default::default())
         };
-        let scene_module = module(device, "scene", shaders::scene_module());
+        let scene_module = module(device, "scene", shaders::scene_module(false));
+        let traced_module = module(device, "traced scene", shaders::scene_module(true));
         let post_module = module(device, "post", shaders::post_module());
         let line_module = module(device, "line", shaders::line_module());
 
@@ -165,7 +170,13 @@ impl Pipelines {
         let post_pipeline_layout = pipeline_layout(device, "post", &post_layout);
         let line_pipeline_layout = pipeline_layout(device, "line", &line_layout);
 
-        let mesh_pipeline = |biased: bool, cull: wgpu::Face| {
+        // Don't make the fast raster path reserve registers for BVH traversal.
+        let mesh_pipeline = |biased: bool, cull: wgpu::Face, trace: bool| {
+            let compare = if !biased && cull == wgpu::Face::Back {
+                wgpu::CompareFunction::LessEqual
+            } else {
+                wgpu::CompareFunction::Less
+            };
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("mesh"),
                 layout: Some(&scene_pipeline_layout),
@@ -176,7 +187,7 @@ impl Pipelines {
                     buffers: &[mesh_buffer()],
                 },
                 fragment: Some(wgpu::FragmentState {
-                    module: &scene_module,
+                    module: if trace { &traced_module } else { &scene_module },
                     entry_point: Some("fs_mesh"),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
@@ -186,7 +197,7 @@ impl Pipelines {
                     })],
                 }),
                 primitive: primitive(wgpu::PrimitiveTopology::TriangleList, Some(cull)),
-                depth_stencil: Some(depth_state(true, wgpu::CompareFunction::Less, biased)),
+                depth_stencil: Some(depth_state(true, compare, biased)),
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
                 cache: None,
@@ -249,9 +260,9 @@ impl Pipelines {
             })
         };
 
-        let mesh = mesh_pipeline(false, wgpu::Face::Back);
-        let mesh_biased = mesh_pipeline(true, wgpu::Face::Back);
-        let mesh_reflection = mesh_pipeline(false, wgpu::Face::Front);
+        let mesh = [false, true].map(|trace| mesh_pipeline(false, wgpu::Face::Back, trace));
+        let mesh_biased = [false, true].map(|trace| mesh_pipeline(true, wgpu::Face::Back, trace));
+        let mesh_reflection = mesh_pipeline(false, wgpu::Face::Front, false);
 
         let depth_normal = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("depth-normal"),
@@ -322,30 +333,35 @@ impl Pipelines {
             cache: None,
         });
 
-        let floor = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("floor"),
-            layout: Some(&scene_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &scene_module,
-                entry_point: Some("vs_floor"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &scene_module,
-                entry_point: Some("fs_floor"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: colour,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: primitive(wgpu::PrimitiveTopology::TriangleStrip, Some(wgpu::Face::Back)),
-            depth_stencil: Some(depth_state(true, wgpu::CompareFunction::Less, false)),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
+        let floor = [false, true].map(|trace| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("floor"),
+                layout: Some(&scene_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &scene_module,
+                    entry_point: Some("vs_floor"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: if trace { &traced_module } else { &scene_module },
+                    entry_point: Some("fs_floor"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: colour,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: primitive(
+                    wgpu::PrimitiveTopology::TriangleStrip,
+                    Some(wgpu::Face::Back),
+                ),
+                depth_stencil: Some(depth_state(true, wgpu::CompareFunction::Less, false)),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
         });
 
         Pipelines {

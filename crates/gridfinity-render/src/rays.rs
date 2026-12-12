@@ -11,6 +11,91 @@ fn corners(vertices: &[f32], index: usize) -> [Vec3; 3] {
     [0, 1, 2].map(|i| Vec3::from_slice(&vertices[index * TRIANGLE + i * VERTEX_STRIDE..]))
 }
 
+#[derive(Clone, Copy)]
+struct Bounds {
+    lo: Vec3,
+    hi: Vec3,
+    count: usize,
+}
+
+impl Bounds {
+    const EMPTY: Self = Self {
+        lo: Vec3::splat(f32::INFINITY),
+        hi: Vec3::splat(f32::NEG_INFINITY),
+        count: 0,
+    };
+
+    fn include(&mut self, other: Self) {
+        self.lo = self.lo.min(other.lo);
+        self.hi = self.hi.max(other.hi);
+        self.count += other.count;
+    }
+
+    fn cost(self) -> f32 {
+        let d = self.hi - self.lo;
+        (d.x * d.y + d.x * d.z + d.y * d.z) * self.count as f32
+    }
+}
+
+// Long walls and floors span many triangle centroids. Minimise the expected
+// number of ray tests instead of putting equal counts in overlapping boxes.
+fn partition(vertices: &[f32], indices: &mut [usize], first: Vec3, last: Vec3) -> usize {
+    const BINS: usize = 12;
+    let scale = Vec3::splat(BINS as f32) / (last - first).max(Vec3::splat(f32::MIN_POSITIVE));
+    let bin =
+        |p: Vec3, axis: usize| (((p[axis] - first[axis]) * scale[axis]) as usize).min(BINS - 1);
+    let mut bins = [[Bounds::EMPTY; BINS]; 3];
+    for &index in indices.iter() {
+        let [a, b, c] = corners(vertices, index);
+        let bounds = Bounds {
+            lo: a.min(b).min(c),
+            hi: a.max(b).max(c),
+            count: 1,
+        };
+        let centre = a + b + c;
+        for (axis, row) in bins.iter_mut().enumerate() {
+            row[bin(centre, axis)].include(bounds);
+        }
+    }
+    let mut best = f32::INFINITY;
+    let mut split = None;
+    for (axis, row) in bins.iter().enumerate() {
+        let mut right = [Bounds::EMPTY; BINS];
+        for i in (1..BINS).rev() {
+            let mut suffix = row[i];
+            if i + 1 < BINS {
+                suffix.include(right[i + 1]);
+            }
+            right[i] = suffix;
+        }
+        let mut left = Bounds::EMPTY;
+        for i in 1..BINS {
+            left.include(row[i - 1]);
+            // Bound recursion even for exponentially spaced or coincident faces.
+            if left.count.min(right[i].count) < indices.len().div_ceil(16) {
+                continue;
+            }
+            let cost = left.cost() + right[i].cost();
+            if cost < best {
+                best = cost;
+                split = Some((axis, i));
+            }
+        }
+    }
+    let Some((axis, boundary)) = split else {
+        return indices.len() / 2;
+    };
+    let mut middle = 0;
+    for i in 0..indices.len() {
+        let [a, b, c] = corners(vertices, indices[i]);
+        if bin(a + b + c, axis) < boundary {
+            indices.swap(i, middle);
+            middle += 1;
+        }
+    }
+    middle
+}
+
 // Nodes are two words: bounds, escape offset, and triangle count (zero
 // for branches). Leaves immediately follow their header, three words per
 // triangle. The spare components carry the linear diffuse reflectance.
@@ -40,14 +125,7 @@ fn pack(vertices: &[f32], indices: &mut [usize], words: &mut Vec<Word>) {
             }
         }
     } else {
-        let span = last - first;
-        let axis = if span.z > span.x.max(span.y) { 2 } else { usize::from(span.y > span.x) };
-        let middle = indices.len() / 2;
-        let centroid = |i| {
-            let [a, b, c] = corners(vertices, i);
-            a[axis] + b[axis] + c[axis]
-        };
-        indices.select_nth_unstable_by(middle, |&i, &j| centroid(i).total_cmp(&centroid(j)));
+        let middle = partition(vertices, indices, first, last);
         let (left, right) = indices.split_at_mut(middle);
         pack(vertices, left, words);
         pack(vertices, right, words);

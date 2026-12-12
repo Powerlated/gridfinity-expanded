@@ -309,102 +309,133 @@ impl Renderer {
         }
         // Keep the first frame pixel-centred for navigation. Every subsequent
         // sample refines all pixels together, including their screen-space history.
-        let sample = self.accumulated;
-        let mut eye = cam.eye();
-        let mut view_proj = steady;
-        if level.depth_of_field() && bounds.is_some() && sample > 0 {
-            if sample == 1 {
-                let direction = (cam.target - eye).normalize();
-                self.focus_distance = self.rays.as_ref()
-                    .and_then(|mesh| mesh.focus(eye, direction, cam.near_far()))
-                    .unwrap_or(cam.distance);
-            }
-            let (view, offset) = lens_sample(steady, self.focus_distance, sample - 1, samples - 1);
-            view_proj = view;
-            eye += offset;
-        }
-        if sample > 0 {
-            let (ox, oy) = jitter_offset(sample - 1);
-            let shift = Vec3::new(2.0 * ox / output.width as f32, -2.0 * oy / output.height as f32, 0.0);
-            view_proj = Mat4::from_translation(shift) * view_proj;
-        }
-
-        let mut frame = Frame {
-            level,
-            view_proj,
-            eye,
-            time,
-            bounds,
-            shadow_view_proj: bounds.map(|(min, max)| scene::shadow_view_proj(min, max)),
-            shadow_world_texel: bounds
-                .map(|(min, max)| scene::shadow_world_texel(min, max, level.shadow_resolution()))
-                .unwrap_or(0.0),
-            has_shadow: false,
-            has_occlusion: false,
-            has_reflection: false,
-            trace: false,
-            floor_presence: if bounds.is_some() {
-                scene::floor_presence(cam.pitch)
-            } else {
-                0.0
-            },
-            near_far: cam.near_far(),
-            layer_lines: f32::from(level.layer_lines()),
-            sample,
-            scene_ldr: if posts && self.hdr { 0.0 } else { 1.0 },
-        };
-
         let (width, height) = (output.width, output.height);
-
-        if bounds.is_some() {
-            if level.shadow() {
-                frame.has_shadow =
-                    self.draw_shadow_map(device, queue, &mut encoder, level, frame.shadow_view_proj);
+        // Small views can be refresh-rate limited. Pair refinements, not navigation
+        // frames, and resolve only the visible result. Keep history per sample.
+        let batch = if posts && self.accumulated > 0 && width * height <= 800_000 {
+            2.min(samples - self.accumulated)
+        } else {
+            1
+        };
+        for sample in self.accumulated..self.accumulated + batch {
+            let mut eye = cam.eye();
+            let mut view_proj = steady;
+            if level.depth_of_field() && bounds.is_some() && sample > 0 {
+                if sample == 1 {
+                    let direction = (cam.target - eye).normalize();
+                    self.focus_distance = self
+                        .rays
+                        .as_ref()
+                        .and_then(|mesh| mesh.focus(eye, direction, cam.near_far()))
+                        .unwrap_or(cam.distance);
+                }
+                let (view, offset) =
+                    lens_sample(steady, self.focus_distance, sample - 1, samples - 1);
+                view_proj = view;
+                eye += offset;
             }
-            frame.trace = level == Quality::High && self.rays.is_some() && frame.has_shadow && sample > 0;
-            if !frame.trace && level.reflection() && frame.floor_presence > 0.0 {
-                frame.has_reflection =
-                    self.draw_reflection(device, queue, &mut encoder, &frame, output);
-            }
-            if level.ambient_occlusion() {
-                let (view_proj, eye) = (frame.view_proj, frame.eye);
-                let bounce = sample > 0;
-                frame.has_occlusion = self.draw_occlusion(
-                    device, queue, &mut encoder, &frame, output, &view_proj, eye, OcclusionView::Scene { bounce },
+            if sample > 0 {
+                let (ox, oy) = jitter_offset(sample - 1);
+                let shift = Vec3::new(
+                    2.0 * ox / output.width as f32,
+                    -2.0 * oy / output.height as f32,
+                    0.0,
                 );
+                view_proj = Mat4::from_translation(shift) * view_proj;
+            }
+
+            let mut frame = Frame {
+                level,
+                view_proj,
+                eye,
+                time,
+                bounds,
+                shadow_view_proj: bounds.map(|(min, max)| scene::shadow_view_proj(min, max)),
+                shadow_world_texel: bounds
+                    .map(|(min, max)| {
+                        scene::shadow_world_texel(min, max, level.shadow_resolution())
+                    })
+                    .unwrap_or(0.0),
+                has_shadow: false,
+                has_occlusion: false,
+                has_reflection: false,
+                trace: false,
+                floor_presence: if bounds.is_some() {
+                    scene::floor_presence(cam.pitch)
+                } else {
+                    0.0
+                },
+                near_far: cam.near_far(),
+                layer_lines: f32::from(level.layer_lines()),
+                sample,
+                scene_ldr: if posts && self.hdr { 0.0 } else { 1.0 },
+            };
+
+            if bounds.is_some() {
+                if level.shadow() {
+                    frame.has_shadow = self.draw_shadow_map(
+                        device,
+                        queue,
+                        &mut encoder,
+                        level,
+                        frame.shadow_view_proj,
+                    );
+                }
+                frame.trace =
+                    level == Quality::High && self.rays.is_some() && frame.has_shadow && sample > 0;
+                if !frame.trace && level.reflection() && frame.floor_presence > 0.0 {
+                    frame.has_reflection =
+                        self.draw_reflection(device, queue, &mut encoder, &frame, output);
+                }
+                if level.ambient_occlusion() {
+                    let (view_proj, eye) = (frame.view_proj, frame.eye);
+                    let bounce = sample > 0;
+                    frame.has_occlusion = self.draw_occlusion(
+                        device,
+                        queue,
+                        &mut encoder,
+                        &frame,
+                        output,
+                        &view_proj,
+                        eye,
+                        OcclusionView::Scene { bounce },
+                    );
+                }
+            }
+
+            if !self.scene.ensure(device, width, height) {
+                self.presented = None;
+                self.rendered = None;
+                return encoder.finish();
+            }
+
+            if !posts {
+                self.draw_scene(device, queue, &mut encoder, &frame, output);
+                self.presented = Some(viewport);
+                self.rendered = Some((width, height));
+                self.presentation = Presentation::Scene;
+                return encoder.finish();
+            }
+
+            if !self.accumulation.ensure(device, width, height)
+                || !self.resolved.ensure(device, width, height)
+            {
+                self.presented = None;
+                self.rendered = None;
+                return encoder.finish();
+            }
+
+            self.draw_scene(device, queue, &mut encoder, &frame, output);
+            if sample > 0 {
+                self.accumulate(device, queue, &mut encoder, width, height, sample);
             }
         }
-
-        if !self.scene.ensure(device, width, height) {
-            self.presented = None;
-            self.rendered = None;
-            return encoder.finish();
-        }
-
-        if !posts {
-            self.draw_scene(device, queue, &mut encoder, &frame, output);
-            self.presented = Some(viewport);
-            self.rendered = Some((width, height));
-            self.presentation = Presentation::Scene;
-            return encoder.finish();
-        }
-
-        if !self.accumulation.ensure(device, width, height)
-            || !self.resolved.ensure(device, width, height)
-        {
-            self.presented = None;
-            self.rendered = None;
-            return encoder.finish();
-        }
-
-        self.draw_scene(device, queue, &mut encoder, &frame, output);
-        self.accumulate(device, queue, &mut encoder, width, height, sample);
         let bloom = self.hdr && level.bloom() && self.draw_bloom(device, queue, &mut encoder, level, width, height);
         self.resolve(device, queue, &mut encoder, width, height, bloom);
         self.presented = Some(viewport);
         self.rendered = Some((width, height));
         self.presentation = Presentation::Resolved;
-        self.accumulated += 1;
+        self.accumulated += batch;
         encoder.finish()
     }
 
@@ -679,7 +710,12 @@ impl Renderer {
             return true;
         }
 
-        let tolerance = scene::scene_radius(min, max) * OCCLUSION_DEPTH_TOLERANCE_FRACTION;
+        let radius = scene::scene_radius(min, max);
+        let tolerance = radius * OCCLUSION_DEPTH_TOLERANCE_FRACTION;
+        // If even the farthest mesh point is over 100 exponential falloffs
+        // away from the clear plane, background taps carry no surface colour.
+        let farthest = eye.distance((min + max) * 0.5) + radius;
+        let isolated = frame.near_far.1 * 0.99 > farthest + 100.0 * tolerance.max(1e-4);
         for (index, direction) in [(0usize, [1.0f32, 0.0f32]), (1, [0.0, 1.0])] {
             let mut blur = PostUniform {
                 target_size: [width as f32, height as f32],
@@ -688,6 +724,7 @@ impl Renderer {
                 ..Default::default()
             };
             blur.params[1] = tolerance;
+            blur.flags[0] = f32::from(isolated);
             let offset = self.arenas.post.push(queue, &blur);
             let Some(depth) = prepass.depth_view() else { return false };
             let (source, target) = if index == 0 {
@@ -927,7 +964,6 @@ impl Renderer {
         let backdrop_offset = self.arenas.scene.push(queue, &backdrop);
 
         let mut floor = backdrop;
-        floor.toggles[0] = f32::from(frame.trace);
         floor.toggles[1] = frame.floor_presence;
         floor.toggles[2] = if frame.has_reflection { 1.0 } else { 0.0 };
         let floor_offset = self.arenas.scene.push(queue, &floor);
@@ -935,7 +971,7 @@ impl Renderer {
         let mut mesh = backdrop;
         mesh.toggles[0] = if frame.has_occlusion { 1.0 } else { 0.0 };
         mesh.toggles[1] = f32::from(frame.level == Quality::High && self.contours.is_some());
-        mesh.toggles[2] = f32::from(frame.level == Quality::High) + f32::from(frame.trace);
+        mesh.toggles[2] = f32::from(frame.level == Quality::High);
         let mesh_offset = self.arenas.scene.push(queue, &mesh);
 
         let line = LineUniform {
@@ -990,8 +1026,19 @@ impl Renderer {
         let near_bind = line_bind_group(device, &self.pipelines, &self.arenas.line, near_offset);
         let far_bind = line_bind_group(device, &self.pipelines, &self.arenas.line, far_offset);
 
-        let Some(colour) = self.scene.colour_view() else { return };
-        let Some(depth) = self.scene.depth_view() else { return };
+        // The first sample has unit weight and never reads history.
+        let target = if frame.sample == 0 && (frame.level.antialias() || frame.level.bloom()) {
+            &self.accumulation
+        } else {
+            &self.scene
+        };
+        let Some(colour) = target.colour_view() else { return };
+        // The AO prepass already found the closest triangle at each pixel.
+        // Diagnostic lines require a separate polygon-offset depth buffer.
+        let reuse = frame.has_occlusion && self.line_count == 0 && frame.level.occlusion_divisor() == 1;
+        let depth_target = if reuse { &self.prepass } else { &self.scene };
+        let Some(depth) = depth_target.depth_view() else { return };
+        let variant = usize::from(frame.trace);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("scene"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1006,8 +1053,8 @@ impl Renderer {
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth,
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Store,
+                    load: if reuse { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(1.0) },
+                    store: wgpu::StoreOp::Discard,
                 }),
                 stencil_ops: None,
             }),
@@ -1020,14 +1067,15 @@ impl Renderer {
         // only uncovered pixels. Diagnostic edges still see the final depth.
         if let Some(vertices) = self.vertices.as_ref() {
             let biased = self.line_count > 0;
-            pass.set_pipeline(if biased { &self.pipelines.mesh_biased } else { &self.pipelines.mesh });
+            let meshes = if biased { &self.pipelines.mesh_biased } else { &self.pipelines.mesh };
+            pass.set_pipeline(&meshes[variant]);
             pass.set_bind_group(0, &mesh_bind, &[]);
             pass.set_vertex_buffer(0, vertices.slice(..));
             pass.draw(0..self.vertex_count, 0..1);
         }
 
         if frame.bounds.is_some() {
-            pass.set_pipeline(&self.pipelines.floor);
+            pass.set_pipeline(&self.pipelines.floor[variant]);
             pass.set_bind_group(0, &floor_bind, &[]);
             pass.draw(0..4, 0..1);
         }

@@ -124,7 +124,10 @@ pub(super) fn upload_words(
     if texels.is_empty() || texels.len() > limit as usize * limit as usize {
         return None;
     }
-    let width = (texels.len() as u32).min(limit);
+    // A power-of-two row pitch turns every hierarchy lookup into a mask
+    // and shift. Keep the last row small on ordinary meshes.
+    let len = texels.len() as u32;
+    let width = len.div_ceil(limit).max(len.min(256)).next_power_of_two().min(limit);
     let height = (texels.len() as u32).div_ceil(width);
     let extent = wgpu::Extent3d {
         width,
